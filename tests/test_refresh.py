@@ -32,6 +32,8 @@ class FakeSites:
         self.logins: list[dict] = []
         # What each program's page says about expiring, by key.
         self.expiring: dict[str, list] = {}
+        # The sign-in each program's site leaves after a run that read the balance, by key.
+        self.sessions: dict[str, list] = {}
 
     def __call__(
         self,
@@ -45,6 +47,7 @@ class FakeSites:
         seed_cookies=None,
         on_new_login=None,
         on_expirations=None,
+        on_session=None,
     ):
         self.calls.append((provider.key, view is not None))
         self.profiles.append(profile)
@@ -58,6 +61,8 @@ class FakeSites:
             raise answer
         if on_expirations:
             on_expirations(self.expiring.get(provider.key, []))
+        if on_session and provider.key in self.sessions:
+            on_session(self.sessions[provider.key])
         return answer
 
 
@@ -868,3 +873,31 @@ def test_a_sign_in_takes_the_place_of_a_refresh_waiting_its_turn(settings):
         let_go.set()
         app.state.refresher.wait(10)
         assert [call for call in sites.calls if call[0] == "delta"] == [("delta", True)]
+
+
+def test_a_sign_in_is_kept_for_the_next_refresh(settings):
+    # The cookies that keep the site signed in, which Chrome forgets when it closes, are kept
+    # (encrypted) after a run that read the balance, and handed back to the next run.
+    sites = FakeSites()
+    signed_in = [{"name": "session", "value": "abc", "domain": ".united.com", "path": "/", "expires": -1}]
+    sites.sessions["united"] = signed_in
+    app = open_app(settings, sites)
+    with TestClient(app, base_url="http://127.0.0.1") as window:
+        window.get("/?token=t")
+        link_with_login(window, "united")
+        app.state.refresher.wait()
+        with app.state.sessionmaker() as db:
+            account = db.query(LoyaltyAccount).one()
+            assert accounts.read_session_state(app.state.vault, account) == {"cookies": signed_in}
+            assert b"abc" not in account.session_state_encrypted
+
+        post_form(window, "/refresh", {}, token_from="/")
+        app.state.refresher.wait()
+        assert sites.seeds[-1] == signed_in
+
+        # A run that didn't get in drops it: the site ended that sign-in.
+        sites.answers["united"] = fetching.NeedsPerson("United wants to confirm it's you.")
+        post_form(window, "/refresh", {}, token_from="/")
+        app.state.refresher.wait()
+        with app.state.sessionmaker() as db:
+            assert db.query(LoyaltyAccount).one().session_state_encrypted is None

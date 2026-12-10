@@ -86,6 +86,9 @@ class FakeBank:
         newsletter: bool = False,
         says_once: str = "",
         needs_keys: bool = False,
+        choices: bool = False,
+        blocked: bool = False,
+        stalls_after_code: bool = False,
     ):
         self.two_step, self.in_iframe, self.balance, self.shows = two_step or sign_in_on_page, in_iframe, balance, shows
         self.sign_in_on_page, self.confirm_in_place, self.clears_form_once = (
@@ -105,6 +108,16 @@ class FakeBank:
         # Capital One does with a box filled in all at once.
         self.needs_keys = needs_keys
         self.user_agents: list[str] = []
+        # Like American: first pick where the code goes, then type it in a box with a "Remember this
+        # device" box beside it, and only a remembered browser is trusted later.
+        self.choices = choices
+        self.sent_to: list[str] = []
+        self.remembered = False
+        # Like aa.com's robot check: every sign-in is turned away with Akamai's "Access Denied".
+        self.blocked = blocked
+        # After the right code, the page says "Signing you in…" and goes nowhere: what United's
+        # page did before it closed.
+        self.stalls_after_code = stalls_after_code
 
     async def _note_browser(self, request: Request, call_next):
         self.user_agents.append(request.headers.get("user-agent", ""))
@@ -118,6 +131,7 @@ class FakeBank:
                 Route("/signin", self.signin, methods=["GET", "POST"]),
                 Route("/signin/form", self.signin_form, methods=["GET", "POST"]),
                 Route("/verify", self.verify, methods=["GET", "POST"]),
+                Route("/verify/send", self.send_code, methods=["POST"]),
                 Route("/search", self.search),
                 Route("/subscribe", self.subscribe),
             ],
@@ -159,6 +173,13 @@ class FakeBank:
         if self.two_step and "password" not in form:
             return page(self._form(username=str(username)))
         self.logins += 1
+        if self.blocked:
+            return HTMLResponse(
+                "<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1>"
+                "<p>You don't have permission to access this page on this server.</p>"
+                "<p>Reference #18.5b2c3d4e.1796923017.abcdef</p></body></html>",
+                status_code=403,
+            )
         if self.clears_form_once and self.logins == 1:
             said = f"<p>{self.says_once}</p>" if self.says_once else ""
             return page(said + self._form(username=str(username) if self.two_step else None))
@@ -173,7 +194,25 @@ class FakeBank:
             return self._signed_in(request)
         return RedirectResponse("/account?step=confirm" if self.confirm_in_place else "/verify", 303)
 
+    async def send_code(self, request: Request):
+        form = await request.form()
+        self.sent_to.append(str(form.get("to", "")))
+        return page(
+            "<h1>Enter your verification code</h1><p>We sent it to you.</p><form method=post action='/verify'>"
+            "<label for=otp>Verification code</label><input id=otp name=code autocomplete=one-time-code>"
+            "<label><input type=checkbox name=remember> Remember this device</label>"
+            "<button>Verify</button></form><button type=button>Send a new code</button>"
+        )
+
     async def verify(self, request: Request):
+        if request.method == "GET" and self.choices:
+            self.codes_asked += 1
+            return page(
+                "<h1>Let's confirm it's really you</h1><p>How should we send your code?</p>"
+                "<form method=post action='/verify/send'><button name=to value=text>Text to *******60</button>"
+                "<button name=to value=email>Email to RA****@EXAMPLE.COM</button></form>"
+                "<a href='/help'>Call us</a>"
+            )
         if request.method == "GET":
             self.codes_asked += 1
             return page(
@@ -182,8 +221,23 @@ class FakeBank:
             )
         form = await request.form()
         if form.get("code") != CODE:
+            if self.choices:
+                return page(
+                    "<h1>Enter your verification code</h1><p>That code is incorrect. Try again.</p>"
+                    "<form method=post action='/verify'><label for=otp>Verification code</label>"
+                    "<input id=otp name=code autocomplete=one-time-code><button>Verify</button></form>"
+                )
             return page("<p>Wrong code</p>")
+        self.remembered = form.get("remember") == "on"
         response = self._signed_in(request)
+        if self.stalls_after_code:
+            stalled = page("<p>Signing you in…</p>")
+            for header, value in response.raw_headers:
+                if header == b"set-cookie":
+                    stalled.raw_headers.append((header, value))
+            response = stalled
+        if self.choices and not self.remembered:
+            return response
         device = secrets.token_hex(8)
         self.trusted.add(device)
         response.set_cookie("device", device, max_age=86400 * 365)

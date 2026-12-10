@@ -46,6 +46,112 @@
     flush();
   };
 
+  // The site's "confirm it's you" step, in the app's own boxes: where to send the code, the code,
+  // or "approve it on your phone". What the site wrote goes in as text, never as HTML.
+  const ask = document.getElementById("ask");
+  const back = document.getElementById("ask-back");
+  const steps = {
+    choose: document.getElementById("ask-choose"),
+    code: document.getElementById("ask-code"),
+    approve: document.getElementById("ask-approve"),
+  };
+  const choices = document.getElementById("ask-choices");
+  const codeBox = document.getElementById("ask-code-box");
+  const sent = document.getElementById("ask-sent");
+  const problem = document.getElementById("ask-problem");
+  const remember = document.getElementById("ask-remember");
+  let asked = 0;
+  // You chose to see the site's own page instead of the question.
+  let showPage = false;
+  const answer = (event) => {
+    outbox.push(event);
+    flush();
+  };
+  const idle = () => {
+    for (const button of ask.querySelectorAll("button")) {
+      button.disabled = false;
+      button.classList.remove("is-busy");
+      if (button.dataset.label) button.textContent = button.dataset.label;
+    }
+  };
+  const busy = (button) => {
+    button.dataset.label ??= button.textContent;
+    button.textContent = button.dataset.busy || button.textContent;
+    button.classList.add("is-busy");
+    button.disabled = true;
+  };
+  const layout = (question) => {
+    const asking = Boolean(question) && !showPage;
+    ask.hidden = !asking;
+    screen.hidden = asking;
+    document.getElementById("screen-about").hidden = asking;
+    back.hidden = !(question && showPage);
+    if (!asking) fit();
+  };
+  const putQuestion = (question) => {
+    if (!question) {
+      asked = 0;
+      layout(null);
+      return;
+    }
+    if (question.number === asked) return;
+    asked = question.number;
+    idle();
+    for (const [kind, step] of Object.entries(steps)) step.hidden = kind !== question.kind;
+    remember.hidden = !question.remember;
+    if (question.kind === "choose") {
+      for (const old of choices.querySelectorAll(".ask-choice")) old.remove();
+      question.choices.forEach((words, index) => {
+        const row = document.createElement("label");
+        row.className = "ask-choice";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "choice";
+        radio.value = String(index);
+        radio.checked = index === 0;
+        const text = document.createElement("span");
+        text.textContent = words;
+        row.append(radio, text);
+        choices.append(row);
+      });
+    } else if (question.kind === "code") {
+      sent.textContent = question.sent ? `Code sent · ${question.sent}` : "Type the code the site sent you.";
+      problem.textContent = question.problem || "";
+      problem.hidden = !question.problem;
+      codeBox.value = "";
+      if (!showPage) codeBox.focus({ preventScroll: true });
+    }
+    layout(question);
+  };
+  let current = null;
+  steps.choose.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const picked = steps.choose.querySelector("input[name=choice]:checked");
+    if (!picked) return;
+    busy(event.submitter || steps.choose.querySelector("button"));
+    answer({ kind: "choose", choice: Number(picked.value) });
+  });
+  steps.code.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const code = codeBox.value.replace(/[\s-]/g, "");
+    if (!code) return;
+    busy(event.submitter || steps.code.querySelector("button[type=submit]"));
+    answer({ kind: "code", code });
+  });
+  document.getElementById("ask-resend").addEventListener("click", (event) => {
+    busy(event.currentTarget);
+    answer({ kind: "resend" });
+  });
+  document.getElementById("ask-show-page").addEventListener("click", () => {
+    showPage = true;
+    layout(current);
+    keys.focus({ preventScroll: true });
+  });
+  back.addEventListener("click", () => {
+    showPage = false;
+    layout(current);
+  });
+
   // Where on the page a pointer is, in the page's own pixels.
   const place = (event) => {
     const box = canvas.getBoundingClientRect();
@@ -146,6 +252,8 @@
     }
     note.textContent = status.note || note.dataset.default;
     note.classList.toggle("sign-in-asks", Boolean(status.note));
+    current = status.question;
+    putQuestion(status.question);
     if (status.picture > shown) draw(status.picture, status.width, status.height);
     return true;
   };

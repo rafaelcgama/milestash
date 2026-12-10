@@ -58,15 +58,21 @@ nothing sits in the menu bar or next to the clock. Closing the window quits it.
   this computer the way it remembers your own Chrome and stops asking.
 - **Balances refresh by themselves** every time you open the app, three programs at a time.
   **Refresh now** does it on demand, and **Refresh** on a program's page does just that one.
-  Chrome works invisibly, with no window, tab, Dock icon or taskbar button, and types the saved
-  login one key at a time, like a person.
+  Chrome works invisibly, with no window, tab, Dock icon or taskbar button. It signs in like a
+  person: it moves the pointer to each box, types one key at a time at an uneven pace, and clicks
+  the form's own buttons. After a run that read the balance, the app keeps the site's sign-in
+  (encrypted), so the next refresh is usually still signed in and types no login at all.
 - **Needs your sign-in** means a site wants something only you can give, like a code by text,
-  usually only the first time. Click **Sign in** on the program, even while others refresh: the
-  site's page shows right in Milestash, with a note saying what the site wants. The app types
-  your saved login; you click and type on the page like in a browser to finish, like entering the
-  code. It's the same hidden Chrome that does the refreshes, so the site gets to know that browser,
-  and from then on refreshes run out of sight again. **Stop** ends the sign-in; nothing else
-  opens, ever.
+  usually only the first time. Click **Confirm it's you** (or **Sign in**) on the program, even
+  while others refresh. The app types your saved login and puts the site's question in its own
+  window: pick where the code goes (like "Text to \*\*\*\*\*\*\*60"), then type the code in
+  Milestash's box, which your Mac can fill in from Messages. Sites that send a request to their
+  phone app instead show "Approve on your phone", and the app carries on once you do. The app
+  ticks the site's "Remember this device" box for you, so the site asks once. Anything else the
+  site shows, use the link to show the site's own page, and click and type on it like in a
+  browser. It's the same hidden Chrome that does the refreshes, so the site gets to know that
+  browser, and from then on refreshes run out of sight again. **Stop** ends the sign-in; nothing
+  else opens, ever.
 - **Check your login** means the site turned down the saved username or password. Click
   **Sign in** and sign in yourself on the site's page, and the app keeps the login that works; or
   save it again. The app never retries a rejected login by itself, so your account doesn't get
@@ -134,7 +140,7 @@ Everything lives in one folder: `~/Library/Application Support/Milestash` on a M
 | --- | --- |
 | `settings.env` | Your encryption keys. Back it up: without it, saved logins can't be decrypted. |
 | `milestash.db` | Your programs and balance history. |
-| `Browser/` | Each program's Chrome profile: the site's cookies, which keep it signed in and remember this computer. Deleting one makes that site ask for a security code again. |
+| `Browser/` | Each program's Chrome profile: the site's cookies, which remember this computer. Deleting one makes that site ask for a security code again. |
 | `Diagnostics/` | A log of what the app did and screenshots of pages where a fetch failed. Safe to send when something needs fixing: the screenshots black out every box, so nothing typed shows (cover account numbers the page itself shows). **Help → Show Diagnostics in Finder** (**in File Explorer** on Windows) opens it. |
 
 ### Security
@@ -143,7 +149,8 @@ Everything lives in one folder: `~/Library/Application Support/Milestash` on a M
   account. They're only ever sent to the program's own website.
 - The sites' cookies stay in each program's Chrome profile, which Chrome encrypts the same way it
   protects your own Chrome's cookies: with your Mac's Keychain, or on Windows with your Windows
-  account.
+  account. The few that keep a site signed in, which Chrome forgets when it closes, are kept in the
+  database encrypted like the logins, and dropped once the site ends that sign-in.
 - Only you can open the app's folder or read what the app writes. (On Windows, the folder is in
   your own AppData, which other people on the PC can't open.)
 - The app's pages are served only to its own window on your computer. Each launch makes a new secret
@@ -152,8 +159,10 @@ Everything lives in one folder: `~/Library/Application Support/Milestash` on a M
 - The pages run only the app's own scripts, can't be shown inside another site and aren't kept on
   disk.
 - While you sign in, the pictures of the site's page stay in the app's memory and are gone when
-  the sign-in ends. Only the app's own window can see them, and only clicks, scrolls, keys and
-  text reach the site's page from it, each one checked first. Nothing you type there is logged.
+  the sign-in ends. Only the app's own window can see them, and only clicks, scrolls, keys, text
+  and your answers to the site's question (a choice from its list, or a code of letters and digits)
+  reach the site's page from it, each one checked first. Nothing you type there is logged, codes
+  included.
 - Updates come only from this repository's releases on GitHub, over HTTPS, and must match the
   SHA-256 GitHub lists for them, or nothing is installed.
 
@@ -233,7 +242,8 @@ src/milestash/
   system.py      which computer it runs on, and what it calls things (Finder or File Explorer)
   windows.py     Windows only: one copy at a time, the screen, Chrome's version
   fetching.py    signs in with Chrome, in each program's own profile, and reads a balance
-  sign_in_view.py  carries a sign-in's page to the window, and your clicks and keys back
+  sign_in_view.py  carries a sign-in's page and the site's questions to the window, and your
+                   clicks, keys and answers back
   providers/     one module per program: where its balance page is and how to read it
   services/      accounts, balances, background refresh
   updates.py     Check for Updates, one-click install (.dmg or Setup.exe), Move to Applications

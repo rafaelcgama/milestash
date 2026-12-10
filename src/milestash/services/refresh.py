@@ -252,8 +252,10 @@ class Refresher:
             provider = get_provider(account.provider)
             login = account.credentials_encrypted
             credentials = accounts.read_credentials(self._vault, account) or {}
-            # Versions before 0.5 kept the site's cookies in the database: carry them into the new
-            # Chrome profile once, so the site still knows this computer.
+            # The site's sign-in from the last run that read the balance: the cookies that only
+            # last while a browser stays open, which Chrome drops when it closes. Put back, a refresh
+            # soon after a sign-in finds the site still signed in, and needs no login or code.
+            # (Versions before 0.5 kept all the site's cookies here; they carry over the same way.)
             old_state = accounts.read_session_state(self._vault, account) or {}
             rejected = account.sync_status == SyncStatus.LOGIN_REJECTED
         screenshot = self._screenshots_dir / f"{provider.key}.png" if self._screenshots_dir else None
@@ -262,6 +264,8 @@ class Refresher:
         learned: dict[str, str] = {}
         # When the balance expires, if the program's page says.
         expirations: list = []
+        # The site's sign-in, kept for the next run.
+        signed_in: list = []
         try:
             balance = self._fetch(
                 provider,
@@ -275,6 +279,7 @@ class Refresher:
                 seed_cookies=old_state.get("cookies"),
                 on_new_login=learned.update,
                 on_expirations=expirations.extend,
+                on_session=signed_in.extend,
             )
         except Exception as exc:
             status, message = self._outcome(provider, exc)
@@ -296,7 +301,10 @@ class Refresher:
             if learned:
                 accounts.remember_login(self._vault, account, learned)
                 log.info("%s: kept the login you signed in with", provider.key)
-            account.session_state_encrypted = None
+            if signed_in:
+                accounts.save_session_state(self._vault, account, {"cookies": signed_in})
+            else:
+                account.session_state_encrypted = None
             account.last_synced_at = utcnow()
             if balances.held_back_from(db, account, balance) is not None:
                 log.info("%s: the balance fell by more than half, so it waits for you", provider.key)

@@ -4,6 +4,35 @@ Notable changes to Milestash. Versions follow [semantic versioning](https://semv
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-10
+
+### Added
+- Security codes are asked in Milestash's own window. When a site wants to confirm it's you, the
+  sign-in shows its choices ("Text to \*\*\*\*\*\*\*60", "Email to ..."), then a box for the
+  code, which your Mac can fill in from Messages. If the site turns a code down, the window says
+  so and you can type it again or ask for a new one. Sites that send a request to their phone app
+  show "Approve on your phone" and carry on once you approve. The site's own page is still one
+  click away, for anything else it asks.
+- The app ticks the site's "Remember this device" box during a sign-in, so the site asks for a
+  code once instead of on every refresh.
+- A site's sign-in is kept between runs (encrypted, like the logins): Chrome forgets the cookies
+  that keep a site signed in when it closes, so every refresh used to type the login again and
+  set off the site's security check. Now a refresh soon after is still signed in.
+- When a site's robot check turns the app away (like aa.com's "Access Denied"), the program says
+  so plainly instead of failing without a reason.
+
+### Changed
+- Signing in looks more like a person: the pointer moves to each box and button before clicking,
+  keys come at an uneven pace, and a username is sent with the form's own Continue button. Enter
+  is tried again only once, 8 seconds later; sent twice quickly, United answered "Something went
+  wrong".
+- The card's button says **Confirm it's you** when that's what the site wants.
+
+### Fixed
+- United and American signed in, took the security code and then said "page closed before the
+  sign-in finished". Those sites close their page right after the code; the app now goes on in
+  the site's other tab, or opens the balance page again, which is signed in by then.
+
 ## [0.14.1] - 2026-11-07
 
 ### Changed

@@ -77,7 +77,7 @@
     <form method="post" action="/accounts/{{ s.account.id }}/sign-in" class="card-action">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="back" value="dashboard">
-      <button type="submit" class="button button-small" data-busy="Opening…">Sign in</button>
+      <button type="submit" class="button button-small" data-busy="Opening…">{{ "Confirm it's you" if "confirm it's you" in s.account.sync_message else "Sign in" }}</button>
     </form>
     {% endif %}
     {% elif not s.latest %}

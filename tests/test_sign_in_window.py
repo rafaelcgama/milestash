@@ -61,37 +61,34 @@ def test_you_sign_in_from_the_apps_window(settings, monkeypatch):
             window.fill("input[name=credential_password]", PASSWORD)
             window.get_by_role("button", name="Link").click()
 
-            # The refresh after linking shows nothing and stops at the code request: Sign in.
+            # The refresh after linking shows nothing and stops at the code request.
             window.goto(f"{app_url}/")
-            window.get_by_role("button", name="Sign in").click(timeout=60_000)
+            window.get_by_role("button", name="Confirm it's you").click(timeout=60_000)
             window.wait_for_url("**/sign-in?back=dashboard")
-            picture = window.locator("#screen-picture")
-            window.locator(".sign-in-asks").wait_for(timeout=60_000)
+
+            # The site's question, in the app's own boxes: "Get a text" or "Get a call".
+            ask = window.locator("#ask")
+            ask.wait_for(timeout=60_000)
             assert "Capital One wants to confirm it's you" in window.locator("#sign-in-note").inner_text()
-            assert picture.is_visible()
+            assert window.locator(".ask-choice").all_inner_texts() == ["Get a text", "Get a call"]
+            assert not window.locator("#screen-picture").is_visible()
+            if shots := os.environ.get("MILESTASH_SCREENSHOTS"):
+                window.screenshot(path=f"{shots}/ask-choose.png")
 
-            # Where things sit on the site's page, from the same page in another tab, to know where
-            # to click on the picture.
-            status_url = window.url.split("?")[0] + "/status"
-            status = window.evaluate("(url) => fetch(url).then((answer) => answer.json())", status_url)
-            reference = browser.new_page(viewport={"width": int(status["width"]), "height": int(status["height"])})
-            reference.goto(f"{bank_url}/account?step=confirm")
+            # The site's own page is a click away, and back.
+            window.get_by_role("button", name="Show Capital One's page instead").click()
+            window.locator("#screen-picture").wait_for(timeout=10_000)
+            window.get_by_role("button", name="Back to the code").click()
+            ask.wait_for()
 
-            def click_on_the_picture(target):
-                spot, shown = target.bounding_box(), picture.bounding_box()
-                scale = shown["width"] / status["width"]
-                window.mouse.click(
-                    shown["x"] + (spot["x"] + spot["width"] / 2) * scale,
-                    shown["y"] + (spot["y"] + spot["height"] / 2) * scale,
-                )
-
-            get_a_text = reference.get_by_role("button", name="Get a text")
-            click_on_the_picture(get_a_text)
-            get_a_text.click()
-            window.wait_for_timeout(1500)
-            click_on_the_picture(reference.locator("input[name=code]"))
-            window.keyboard.type(CODE)
-            window.keyboard.press("Enter")
+            window.get_by_role("button", name="Send code").click()
+            code_box = window.locator("#ask-code-box")
+            code_box.wait_for(timeout=60_000)
+            assert window.locator("#ask-sent").inner_text() == "Code sent · Get a text"
+            code_box.fill(CODE)
+            if shots:
+                window.screenshot(path=f"{shots}/ask-code.png")
+            window.get_by_role("button", name="Confirm").click()
 
             # Signed in: the balance is read and the window goes back to the dashboard.
             window.wait_for_url(f"{app_url}/", timeout=60_000)

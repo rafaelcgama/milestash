@@ -20,6 +20,7 @@ def browser_path(monkeypatch):
         monkeypatch.setenv("MILESTASH_BROWSER_PATH", CHROME)
     monkeypatch.setattr(fetching, "CHALLENGE_GRACE", 4)
     monkeypatch.setattr(fetching, "QUIET_TIMEOUT", 20)
+    monkeypatch.setattr(fetching, "PERSON_TIMEOUT", 60)
 
 
 @pytest.fixture
@@ -173,10 +174,8 @@ def test_while_you_sign_in_the_app_says_what_the_site_wants(site, tmp_path, monk
 
     balance, view = sign_in(provider, tmp_path / "profile", you=you_after_the_note)
     assert balance == 52300
-    assert view.note == (
-        "fake wants to confirm it's you, usually only the first time. Do what it asks below; "
-        "after that, refreshes run on their own."
-    )
+    # Chase's page offers "Get a text" and "Get a call": the window asks which, in its own boxes.
+    assert view.note == "fake wants to confirm it's you, usually only the first time."
 
 
 def test_a_sign_in_runs_in_the_same_hidden_chrome_as_a_refresh(site, tmp_path):
@@ -604,3 +603,140 @@ def test_each_frame_is_looked_at_once_for_every_label():
     # The first label has the first say, in whichever frame it is.
     assert fetching.read_by_label(page, ("first", "second")) == (1000, "found the label and its number")
     assert looked == [["first", "second"], ["first", "second"]]
+
+
+def answer_in_the_window(view, code=CODE, choice=0):
+    """You, answering the site's question in the app's own boxes: the way to get the code, then the
+    code. Each question is answered once."""
+    answered = set()
+
+    def you(page):
+        question = view.status()["question"]
+        if not question or question["number"] in answered:
+            return
+        answered.add(question["number"])
+        if question["kind"] == "choose":
+            view.send([{"kind": "choose", "choice": choice}])
+        elif question["kind"] == "code":
+            view.send([{"kind": "code", "code": code() if callable(code) else code}])
+
+    return you
+
+
+@needs_browser
+def test_the_code_is_asked_in_the_apps_own_window(site, tmp_path, caplog):
+    # Like American: "Text to *******60" or "Email to RA****@...", then a code box with "Remember
+    # this device" beside it. A "Call us" link on the page is not a way to get the code.
+    bank, provider = site(choices=True)
+    profile = tmp_path / "profile"
+    asked = []
+
+    def you(view):
+        answer = answer_in_the_window(view)
+
+        def look(page):
+            if (question := view.status()["question"]) and question not in asked:
+                asked.append(question)
+            answer(page)
+
+        return look
+
+    with caplog.at_level("INFO", logger="milestash.fetching"):
+        balance, view = sign_in(provider, profile, you=you)
+    assert balance == 52300
+    choose = next(question for question in asked if question["kind"] == "choose")
+    assert choose["choices"] == ["Text to *******60", "Email to RA****@EXAMPLE.COM"]
+    code = next(question for question in asked if question["kind"] == "code")
+    assert code["sent"] == "Text to *******60" and code["remember"] is True
+    assert bank.sent_to == ["text"]
+    # The app ticked "Remember this device", so the site trusts this browser from now on.
+    assert bank.remembered
+    assert "ticked the site's remember-this-device box" in caplog.text
+    assert CODE not in caplog.text
+
+    bank.expire_sessions()
+    assert fetch(provider, profile) == 52300
+    assert bank.codes_asked == 1
+
+
+@needs_browser
+def test_a_code_the_site_turns_down_is_said_and_can_be_typed_again(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(fetching, "CODE_SETTLE", 1)
+    bank, provider = site(choices=True)
+    problems = []
+
+    def you(view):
+        typed = []
+
+        def look(page):
+            question = view.status()["question"]
+            if not question:
+                return
+            if question["kind"] == "choose" and not typed:
+                typed.append("chose")
+                view.send([{"kind": "choose", "choice": 0}])
+            elif question["kind"] == "code" and len(typed) == 1:
+                typed.append("000000")
+                view.send([{"kind": "code", "code": "000000"}])
+            elif question["kind"] == "code" and question.get("problem") and len(typed) == 2:
+                problems.append(question["problem"])
+                typed.append(CODE)
+                view.send([{"kind": "code", "code": CODE}])
+
+        return look
+
+    balance, _ = sign_in(provider, tmp_path / "profile", you=you)
+    assert balance == 52300
+    assert problems and problems[0] == "fake didn't take that code. Check it, or ask for a new one."
+
+
+@needs_browser
+def test_a_page_the_site_closes_after_the_code_is_opened_again(site, tmp_path, caplog):
+    # United and American closed their page right after taking the code. The sign-in went through,
+    # so the balance page, opened again, shows the balance.
+    bank, provider = site(choices=True, stalls_after_code=True)
+
+    def you(view):
+        answer = answer_in_the_window(view)
+
+        def look(page):
+            if bank.sessions and "Signing you in" in page.content():
+                page.close()
+                return
+            answer(page)
+
+        return look
+
+    with caplog.at_level("INFO", logger="milestash.fetching"):
+        balance, _ = sign_in(provider, tmp_path / "profile", you=you)
+    assert balance == 52300
+    assert "the site closed its page; opening the balance page again" in caplog.text
+
+
+@needs_browser
+def test_a_refresh_soon_after_a_sign_in_types_no_login(site, tmp_path):
+    # Chrome forgets the cookies that keep you signed in when it closes. The app keeps them, and the
+    # next run puts them back: the site is still signed in, so no login and no code.
+    bank, provider = site()
+    profile = tmp_path / "profile"
+    kept: list = []
+    balance, _ = sign_in(provider, profile, on_session=kept.extend)
+    assert balance == 52300 and bank.logins == 1
+    assert [cookie["name"] for cookie in kept] == ["session"]
+
+    bank.balance = 61000
+    assert fetch(provider, profile, seed_cookies=kept) == 61000
+    assert bank.logins == 1
+
+    # Once the site ends the sign-in, the run signs in again, and this browser is still trusted.
+    bank.expire_sessions()
+    assert fetch(provider, profile, seed_cookies=kept) == 61000
+    assert bank.logins == 2 and bank.codes_asked == 1
+
+
+@needs_browser
+def test_a_robot_check_is_said_plainly(site, tmp_path):
+    bank, provider = site(blocked=True)
+    with pytest.raises(fetching.FetchProblem, match="robot check turned Milestash away"):
+        fetch(provider, tmp_path / "profile")
+    assert bank.logins == 1

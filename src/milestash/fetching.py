@@ -15,6 +15,7 @@ with another, the app keeps the one that worked.
 """
 
 import base64
+import dataclasses
 import json
 import logging
 import os
@@ -64,16 +65,33 @@ SCROLL_EVERY = 3
 LOGIN_TRIES = 2
 # How long after typing the login an empty box counts as cleared by the site.
 RETRY_AFTER = 3
-# How long after pressing Enter on a username the run clicks the form's Continue button instead.
-NUDGE_AFTER = 3
+# How long after sending a username the run tries once more with Enter, if the page hasn't moved
+# on. Sent twice quickly, United answered "Something went wrong".
+NUDGE_AFTER = 8
 # How long after the login went in a "confirm it's you" page is trusted to be what's showing.
 SETTLE = 2
 # How long a sign-in form shows before the login goes in: the page's own scripts finish setting it
 # up, and a person takes at least that long. Typed right away, Capital One turned the login down.
 FORM_SETTLE = 1.5
-# The pause between keys while typing a login, and before sending it, in seconds.
+# The pause between keys while typing a login, and before sending it, in seconds. Now and then a
+# key takes longer, the way a person's typing goes.
 KEY_PAUSE = (0.05, 0.16)
+SLOW_KEY = 0.06
+SLOW_KEY_PAUSE = (0.25, 0.6)
 SEND_PAUSE = (0.3, 0.7)
+# The pause between moving the pointer onto something and clicking it, and how long the button is
+# held down, in seconds.
+AIM_PAUSE = (0.08, 0.25)
+PRESS = (0.04, 0.12)
+# While you sign in, how long the site's question stays in the app's window after the page stops
+# asking it: the page reloads between steps, and the window shouldn't flicker meanwhile.
+QUESTION_LINGERS = 4
+# After a code went in, how long the page has before the run looks for "that code is wrong", and
+# before it clicks the form's button too, when Enter didn't send it.
+CODE_SETTLE = 3
+# How many times one sign-in opens the balance page again in a new tab when the site closed the
+# one it was on, as United and American did right after their security code.
+REOPEN_TRIES = 2
 # Chrome's window, out of sight. Wider than tall, so the page fits the app's window as you sign in.
 WINDOW_SIZE = (1200, 760)
 # The largest picture of the page sent to the app's window while you sign in, in pixels, and its
@@ -143,11 +161,11 @@ _DEEP_TEXT = r"""
   return document.body ? visit(document.body) : "";
 }
 """
-# Clicks the button that sends a username box's form, like United's "Continue": the nearest one
+# The button that sends a box's form, like United's "Continue" or a code's "Verify": the nearest one
 # around the box, so a Sign in button in the page's header doesn't count.
 _FORM_BUTTON = r"""
 (field) => {
-  const words = /^\s*(continue|next|sign\s*in|log\s*in|log\s*on|submit)\s*$/i;
+  const words = /^\s*(continue|next|sign\s*in|log\s*in|log\s*on|submit|verify|confirm|done)\s*$/i;
   const deep = (root) => {
     const found = [...root.querySelectorAll("button, input[type=submit], input[type=button], [role=button]")];
     for (const element of root.querySelectorAll("*")) if (element.shadowRoot) found.push(...deep(element.shadowRoot));
@@ -187,12 +205,140 @@ _REJECTED_WORDS = re.compile(
     r".{0,40}(?:incorrect|isn.t right|is not right|doesn.t match|don.t match|invalid|wrong|not valid|not recognized)",
     re.IGNORECASE | re.DOTALL,
 )
+# A site's robot check, which no login gets past: Akamai's "Access Denied ... Reference #18.xxx", or
+# "Press & Hold" and the like.
+_BOT_WALL = re.compile(
+    r"access denied.{0,300}reference\s*#|you don.t have permission to access|press (?:&|and) hold"
+    r"|are you a (?:human|robot)|verify (?:that )?you are (?:a )?human|unusual (?:activity|traffic) from your"
+    r"|(?:your )?request (?:was|has been) blocked",
+    re.IGNORECASE | re.DOTALL,
+)
+# A site saying the security code that went in is wrong or too old.
+_CODE_TURNED_DOWN = re.compile(
+    r"(?:code|passcode).{0,60}(?:incorrect|invalid|expired|isn.t right|is not right|doesn.t match|not valid|wrong"
+    r"|didn.t work)|(?:incorrect|invalid|expired|wrong) (?:verification |security |one[- ]time )?(?:code|passcode)",
+    re.IGNORECASE | re.DOTALL,
+)
+# A site waiting for you to approve the sign-in on your phone, like "We sent a notification to
+# the United app".
+_APPROVE_ON_PHONE = re.compile(
+    r"(?:approve|confirm|accept|tap)\b.{0,80}\b(?:notification|(?:mobile |\w+ )?app|phone|device)\b"
+    r"|(?:sent|send) (?:a |you a )?(?:push )?notification|check your (?:phone|mobile device|app)",
+    re.IGNORECASE | re.DOTALL,
+)
 # A site saying it can't show the account right now: one sentence of it, to pass on.
 _SITE_TROUBLE = re.compile(
     r"[^.!\n]*(?:can.t access your account|temporarily unavailable|technical difficult|something went wrong"
     r"|unable to (?:display|load|show) your)[^.!\n]*[.!]?",
     re.IGNORECASE,
 )
+
+# Runs in each frame. What a site's "confirm it's you" step shows: the ways to get a code ("Text to
+# *******60", "Email to RA****@HOTMAIL.COM", "Get a call"), the box for the code (one box, or one
+# per digit), and a "remember this device" box. Looks inside web components too.
+_CHALLENGE = r"""
+() => {
+  const deep = (root, selector) => {
+    const found = [...root.querySelectorAll(selector)];
+    for (const element of root.querySelectorAll("*")) {
+      if (element.shadowRoot) found.push(...deep(element.shadowRoot, selector));
+    }
+    return found;
+  };
+  const shown = (element) => {
+    if (!element.getClientRects().length) return false;
+    const style = getComputedStyle(element);
+    return style.visibility !== "hidden" && style.display !== "none";
+  };
+  const squeeze = (text) => (text || "").replace(/\s+/g, " ").trim();
+  const words = (element) => squeeze(element.innerText || element.value || element.getAttribute("aria-label"));
+  const about = (input) => {
+    const found = [input.name, input.id, input.getAttribute("autocomplete"), input.placeholder,
+                   input.getAttribute("aria-label")];
+    for (const label of input.labels || []) found.push(label.innerText);
+    return squeeze(found.filter(Boolean).join(" ")).toLowerCase();
+  };
+  const typeOf = (input) => (input.getAttribute("type") || "text").toLowerCase();
+
+  // "Text to ***60", "Send code by email", "Get a call": a way to get the code, said in a few words.
+  const way = new RegExp(
+    "^(?:(?:send|get|receive)(?: me)?(?: a| the| my)?(?: code| passcode)?(?: by| via| through| to| with)?\\s+)?" +
+      "(?:a |an )?(?:text(?: message)?|sms|call|phone call|voice(?: call)?|e-?mail)(?:\\b|$)",
+    "i",
+  );
+  // It names where the code goes, with stars, digits or an @, or says no more than "Get a text" or
+  // "Call me", so a "Call us" link elsewhere on the page never counts.
+  const where = /[*•●x]{2,}|\d{2}|@/i;
+  const bare = /^(?:get|send(?: me)?|receive|by)?\s*(?:a |an )?(?:text|sms|call|voice call|e-?mail)(?: me| message)?$/i;
+  const choices = [];
+  const labels = [];
+  const clickable = "button, a, [role=button], [role=radio], [role=option], [role=link], [role=menuitem], " +
+    "label, input[type=radio], li[tabindex]";
+  for (const element of deep(document, clickable)) {
+    if (!shown(element)) continue;
+    const text = element.matches("input") ? about(element) : words(element);
+    if (!text || text.length > 80 || !way.test(text) || !(where.test(text) || bare.test(text))) continue;
+    if (choices.some((chosen) => chosen.contains(element) || element.contains(chosen))) continue;
+    choices.push(element);
+    labels.push(text);
+  }
+
+  const inputs = deep(document, "input").filter((input) => !input.disabled && !input.readOnly);
+  const kinds = ["text", "tel", "number", "password"];
+  const typeable = inputs.filter((input) => shown(input) && kinds.includes(typeOf(input)));
+  const codeWords = /code|otp|one.?time|passcode|verif|\bpin\b|token/i;
+  const digits = typeable.filter((input) => input.maxLength === 1);
+  const code =
+    typeable.find((input) => (input.getAttribute("autocomplete") || "").toLowerCase() === "one-time-code") ||
+    typeable.find((input) => typeOf(input) !== "password" && codeWords.test(about(input)) &&
+      !/search/.test(about(input))) ||
+    (digits.length >= 4 ? digits[0] : null);
+
+  // "Remember this device", "Trust this browser", "Don't ask again on this computer".
+  const rememberWords = new RegExp(
+    "remember|trust|don.?t ask|do not ask|keep me (?:signed|logged)|save (?:this )?(?:device|browser|computer)" +
+      "|recogni[sz]e this",
+    "i",
+  );
+  const near = (element) =>
+    squeeze([element.closest("label")?.innerText, element.parentElement?.innerText].join(" ")).slice(0, 300);
+  let remember = null;
+  let remembered = false;
+  for (const box of inputs.filter((input) => typeOf(input) === "checkbox")) {
+    if (!rememberWords.test(`${about(box)} ${near(box)}`)) continue;
+    const label = box.closest("label") || (box.labels && box.labels[0]);
+    remember = shown(box) ? box : label && shown(label) ? label : null;
+    remembered = box.checked;
+    if (remember) break;
+  }
+  if (!remember) {
+    for (const box of deep(document, "[role=checkbox], [role=switch]")) {
+      if (!shown(box) || !rememberWords.test(`${words(box)} ${near(box)}`)) continue;
+      remember = box;
+      remembered = box.getAttribute("aria-checked") === "true";
+      break;
+    }
+  }
+  return { choices, labels, code, digits: digits.length, remember, remembered };
+}
+"""
+# Clicks "Send a new code", when you ask for one.
+_RESEND = r"""
+() => {
+  const deep = (root) => {
+    const found = [...root.querySelectorAll("button, a, [role=button], [role=link]")];
+    for (const element of root.querySelectorAll("*")) if (element.shadowRoot) found.push(...deep(element.shadowRoot));
+    return found;
+  };
+  const again = new RegExp(
+    "^\\s*(?:re-?send|send (?:a |me a |another )?(?:new )?code|send (?:it )?again|get (?:a )?new code" +
+      "|didn.t (?:get|receive) (?:a |the |it|your )?(?:code)?)",
+    "i",
+  );
+  const named = (element) => element.innerText || element.getAttribute("aria-label") || "";
+  return deep(document).find((element) => element.getClientRects().length && again.test(named(element))) || null;
+}
+"""
 
 # Runs in the page. Finds the number a label names, the way you'd read it on screen: the label and
 # its number sit together in a box, like "163,918" above "Ultimate Rewards® points", while other
@@ -642,13 +788,45 @@ def _empty(field) -> bool:
 
 
 def _click_form_button(field) -> bool:
-    """Click the Continue (or Sign in) button of the form a username box is in."""
+    """Click the Continue (or Sign in, or Verify) button of the form a box is in."""
     try:
         button = field.evaluate_handle(_FORM_BUTTON).as_element()
         if button is None:
             return False
-        button.click(timeout=3000)
+        _click_like_a_person(button)
         return True
+    except Exception:
+        return False
+
+
+def _click_like_a_person(element) -> None:
+    """Move the pointer onto the element along a slight curve, rest a moment, and click somewhere
+    inside it, the way a hand does, instead of a click that comes out of nowhere at its exact
+    middle. Falls back to a plain click for an element that has no place on screen."""
+    element.scroll_into_view_if_needed(timeout=2000)
+    box = element.bounding_box()
+    if not box or box["width"] < 2 or box["height"] < 2:
+        element.click(timeout=3000)
+        return
+    page = element.owner_frame().page if element.owner_frame() else None
+    if page is None:
+        element.click(timeout=3000)
+        return
+    x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
+    y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+    # Halfway there, a little off the straight line, then onto the spot.
+    bend = random.uniform(-40, 40)
+    page.mouse.move(x - random.uniform(60, 160), y + bend, steps=random.randint(4, 9))
+    page.mouse.move(x, y, steps=random.randint(6, 14))
+    _pause(AIM_PAUSE)
+    page.mouse.down()
+    _pause(PRESS)
+    page.mouse.up()
+
+
+def _focused(element) -> bool:
+    try:
+        return bool(element.evaluate("(box) => box.matches(':focus')"))
     except Exception:
         return False
 
@@ -757,14 +935,20 @@ class _TypingWatcher:
         self.username: str | None = None
         self.password: str | None = None
         self._name = "_" + secrets.token_hex(6)
+        self._context = context
+        self.attach(page)
+
+    def attach(self, page) -> None:
+        """Follow the login boxes on this page too: the site went on in a new one."""
         try:
-            connection = context.new_cdp_session(page)
+            connection = self._context.new_cdp_session(page)
             connection.on("Runtime.bindingCalled", self._typed)
             connection.send("Page.enable")
             connection.send("Runtime.enable")
             connection.send("Runtime.addBinding", {"name": self._name})
             source = f"({_WATCH_TYPING})({json.dumps(self._name)})"
             connection.send("Page.addScriptToEvaluateOnNewDocument", {"source": source})
+            connection.send("Runtime.evaluate", {"expression": source})
             self._connection = connection
         except Exception as exc:
             log.info("Can't follow the login boxes: %s", type(exc).__name__)
@@ -809,6 +993,7 @@ def fetch_balance(
     seed_cookies: list[dict[str, Any]] | None = None,
     on_new_login: Callable[[dict[str, str]], None] | None = None,
     on_expirations: Callable[[list[Expiration]], None] | None = None,
+    on_session: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> int:
     """Sign in if needed and read the balance, in hidden Chrome with the program's profile folder.
 
@@ -820,8 +1005,11 @@ def fetch_balance(
     another, on_new_login gets the one that worked.
 
     while_waiting is called on each look at the page while you sign in (tests use it to play you).
-    seed_cookies are added to a new profile: cookies kept by older versions of the app, so the site
-    still knows this Mac.
+    seed_cookies are put back in the profile: the site's sign-in from the last run (see on_session),
+    or cookies kept by older versions of the app, so the site still knows this computer.
+    on_session gets, once the balance is read, the site's cookies that Chrome forgets when it closes:
+    the sign-in itself, on most sites. Handed back as seed_cookies, the next run is still signed in
+    for as long as the site keeps the sign-in going, and types no login.
     """
     if not provider.supports_fetch:
         raise FetchProblem(f"Automatic fetching isn't available for {provider.name} yet.")
@@ -836,7 +1024,9 @@ def fetch_balance(
         page = context.pages[0] if context.pages else context.new_page()
         watcher = _TypingWatcher(context, page) if view else None
         screen = _Screen(context, page, view) if view else None
-        run = _Run(provider, credentials, view, screen, type_login, while_waiting)
+        run = _Run(provider, credentials, view, screen, type_login, while_waiting, context=context, watcher=watcher)
+        run.page = page
+        _watch_page(page, provider)
         if view and not type_login:
             # The site turned the saved login down on the last refresh: you sign in this time.
             run.needs_you(_rejected_note(provider), "")
@@ -844,9 +1034,10 @@ def fetch_balance(
         try:
             balance = _sign_in_and_read(page, run)
         except FetchProblem:
-            if screenshot_to:
-                _screenshot(page, screenshot_to)
+            if screenshot_to and not run.page.is_closed():
+                _screenshot(run.page, screenshot_to)
             raise
+        page = run.page
         if on_expirations:
             try:
                 expirations = read_expirations(page, provider)
@@ -857,6 +1048,11 @@ def fetch_balance(
                 "%s: %s", provider.key, "found when the miles expire" if expirations else "no expiration date shown"
             )
             on_expirations(expirations)
+        if on_session:
+            try:
+                on_session(_session_cookies(context, provider.balance_url))
+            except Exception as exc:  # the balance is what matters
+                log.info("%s: couldn't keep the sign-in: %s", provider.key, type(exc).__name__)
         if watcher and on_new_login and (run.rejected or not type_login):
             if typed := watcher.login(credentials):
                 log.info("%s: keeping the login you signed in with", provider.key)
@@ -869,40 +1065,66 @@ def fetch_balance(
             playwright.stop()
 
 
+def _session_cookies(context, balance_url: str) -> list[dict[str, Any]]:
+    """The program's own cookies that last only while the browser is open, which Chrome drops when it
+    closes. On most sites they're what keeps you signed in."""
+    site = _site(balance_url)
+    kept = []
+    for cookie in context.cookies():
+        domain = str(cookie.get("domain", "")).lstrip(".")
+        if cookie.get("expires", -1) not in (-1, None) and float(cookie["expires"]) > 0:
+            continue
+        if domain == site or domain.endswith("." + site):
+            kept.append(dict(cookie))
+    return kept
+
+
 class _Screen:
     """Shows the hidden Chrome's page in the app's window while you sign in (see sign_in_view), and
     passes your clicks and keys on to the page, as if you made them in Chrome itself."""
 
     def __init__(self, context, page, view: SignInView):
-        self._page, self._view = page, view
-        self._connection: Any = None
+        self._context, self._view = context, view
+        # Your answers to the site's question, asked in the app's own boxes, for the run to act on.
+        self.answers: list[dict[str, Any]] = []
+        self.attach(page)
+
+    def attach(self, page) -> None:
+        """Show this page from now on: the site closed the one before and went on in it."""
+        self._page = page
         try:
-            self._connection = context.new_cdp_session(page)
-            self._connection.on("Page.screencastFrame", self._frame)
+            connection = self._context.new_cdp_session(page)
+            connection.on("Page.screencastFrame", lambda event: self._frame(connection, event))
             width, height = PICTURE_SIZE
-            self._connection.send(
+            connection.send(
                 "Page.startScreencast",
                 {"format": "jpeg", "quality": PICTURE_QUALITY, "maxWidth": width, "maxHeight": height},
             )
         except Exception as exc:
             log.info("Can't show the page in the window: %s", type(exc).__name__)
 
-    def _frame(self, event: dict[str, Any]) -> None:
-        # Chrome sends no more pictures until it hears this one arrived.
+    def _frame(self, connection, event: dict[str, Any]) -> None:
+        if self._page.is_closed():
+            return
         try:
             metadata = event["metadata"]
             self._view.show(base64.b64decode(event["data"]), metadata["deviceWidth"], metadata["deviceHeight"])
         except Exception:
             pass
+        # Chrome sends no more pictures until it hears this one arrived.
         try:
-            self._connection.send("Page.screencastFrameAck", {"sessionId": event["sessionId"]})
+            connection.send("Page.screencastFrameAck", {"sessionId": event["sessionId"]})
         except Exception:
             pass
 
     def pump(self) -> set[str]:
-        """Pass on the clicks and keys you made since the last call. Returns what kinds they were."""
+        """Pass on the clicks and keys you made since the last call. Returns what kinds they were.
+        Answers to the site's question wait in `answers` for the run."""
         kinds = set()
         for event in self._view.take():
+            if event["kind"] in ("choose", "code", "resend"):
+                self.answers.append(event)
+                continue
             kinds.add(event["kind"])
             try:
                 self._dispatch(event)
@@ -993,18 +1215,27 @@ def _pause(span: tuple[float, float]) -> None:
     time.sleep(random.uniform(*span))
 
 
+def _key_pause() -> None:
+    _pause(SLOW_KEY_PAUSE if random.random() < SLOW_KEY else KEY_PAUSE)
+
+
 def _type_into(field, text: str) -> None:
-    """Type like a person: click into the box, then one key at a time. Some sites ignore a box
-    filled in all at once: Capital One answered "We didn't recognize that info"."""
+    """Type like a person: move to the box and click into it, then one key at a time, at an uneven
+    pace. Some sites ignore a box filled in all at once: Capital One answered "We didn't recognize
+    that info"."""
     try:
-        field.click(timeout=2000)
-    except Exception:  # something sits over the box, like a cookie banner: typing still reaches it
+        _click_like_a_person(field)
+    except Exception:
+        pass
+    if not _focused(field):  # something sits over the box, like a cookie banner: typing still reaches it
         field.focus(timeout=2000)
     if field.input_value(timeout=2000):
         field.fill("", timeout=2000)
+    # A box found on the page (a Locator) or one handed over by the page's own script (a handle).
+    press = getattr(field, "press_sequentially", None) or field.type
     for character in text:
-        field.press_sequentially(character, timeout=2000)
-        _pause(KEY_PAUSE)
+        press(character, timeout=2000)
+        _key_pause()
     if field.input_value(timeout=2000) != text:
         # The box changed what was typed, or lost a key: put the login in whole.
         field.fill(text, timeout=2000)
@@ -1024,15 +1255,179 @@ def _type_login(fields: _Fields, credentials: dict[str, str]) -> bool:
         return False
 
 
-def _type_username(fields: _Fields, credentials: dict[str, str]) -> bool:
+def _type_username(fields: _Fields, credentials: dict[str, str], provider: Provider) -> bool:
+    """Type the username and send it the way a person would: with the form's Continue button when
+    it has one (United's isn't a real form, so Enter does nothing there), else with Enter."""
     try:
         _type_into(fields.username, credentials.get("username", ""))
         _pause(SEND_PAUSE)
-        fields.username.press("Enter")
+        if _click_form_button(fields.username):
+            log.info("%s: clicked the form's button", provider.key)
+        else:
+            fields.username.press("Enter")
         return True
     except Exception as exc:
         log.info("Couldn't type the username: %s", type(exc).__name__)
         return False
+
+
+@dataclass
+class _Challenge:
+    """What a site's "confirm it's you" step shows, in one frame (see _CHALLENGE)."""
+
+    choices: list[Any]
+    labels: list[str]
+    code: Any
+    digits: int
+    remember: Any
+    remembered: bool
+
+    @property
+    def anything(self) -> bool:
+        return bool(self.choices or self.code is not None)
+
+
+def _challenge(page) -> _Challenge | None:
+    """The ways to get a code, the box to type it in and a "remember this device" box, from the
+    first frame that shows any of them."""
+    for frame in _frames(page):
+        try:
+            found = frame.evaluate_handle(_CHALLENGE)
+            labels = [str(label) for label in found.get_property("labels").json_value()]
+            choices = [
+                handle.as_element() for _, handle in sorted(found.get_property("choices").get_properties().items())
+            ]
+            code = found.get_property("code").as_element()
+            remember = found.get_property("remember").as_element()
+            seen = _Challenge(
+                choices=[choice for choice in choices if choice is not None][: len(labels)],
+                labels=labels,
+                code=code,
+                digits=int(found.get_property("digits").json_value() or 0),
+                remember=remember,
+                remembered=bool(found.get_property("remembered").json_value()),
+            )
+        except Exception:  # frames come and go while a page loads
+            continue
+        if seen.anything or seen.remember is not None:
+            return seen
+    return None
+
+
+def _watch_page(page, provider: Provider) -> None:
+    """Note in the log when the site closes the page or the page crashes, which ends what's on it."""
+    try:
+        page.on("close", lambda _: log.info("%s: the page closed", provider.key))
+        page.on("crash", lambda _: log.info("%s: the page crashed", provider.key))
+    except Exception:
+        pass
+
+
+def _type_code(challenge: _Challenge, code: str) -> None:
+    """Type a security code into the site's box like a person, then send it. A code split over one
+    box per digit is typed from the first box on, and the page moves along the boxes itself."""
+    box = challenge.code
+    if challenge.digits >= 4:
+        try:
+            _click_like_a_person(box)
+        except Exception:
+            box.focus(timeout=2000)
+        page = box.owner_frame().page
+        for character in code:
+            page.keyboard.type(character)
+            _key_pause()
+    else:
+        _type_into(box, code)
+    _pause(SEND_PAUSE)
+    box.press("Enter")
+
+
+def _answer_challenge(page, run: "_Run", challenge: _Challenge | None, text: str) -> None:
+    """While you sign in: tick the site's "remember this device" box, act on your answer to its
+    question (the way to get the code, the code itself, or a new code), and put its question in the
+    app's window. Anything the app can't put as a question stays on the page, for you to do there."""
+    if run.view is None or run.screen is None:
+        return
+    provider = run.provider
+    now = time.monotonic()
+    remember = False
+    if challenge is not None and challenge.remember is not None:
+        remember = challenge.remembered
+        where = _where(page.url)
+        if not remember and run.types and where not in run.ticked:
+            # Once per page: a box that doesn't say it's ticked isn't clicked again and again.
+            run.ticked.add(where)
+            try:
+                _click_like_a_person(challenge.remember)
+                remember = True
+                log.info("%s: ticked the site's remember-this-device box", provider.key)
+            except Exception as exc:
+                log.info("%s: couldn't tick remember this device: %s", provider.key, type(exc).__name__)
+    answers, run.screen.answers[:] = list(run.screen.answers), []
+    for answer in answers:
+        try:
+            if answer["kind"] == "choose" and challenge is not None and answer["choice"] < len(challenge.choices):
+                _click_like_a_person(challenge.choices[answer["choice"]])
+                run.sent_to = challenge.labels[answer["choice"]]
+                run.code_at, run.code_checked = 0.0, False
+                log.info("%s: asked for a code (way %d)", provider.key, answer["choice"] + 1)
+                return
+            if answer["kind"] == "code" and challenge is not None and challenge.code is not None:
+                _type_code(challenge, answer["code"])
+                run.code_at, run.code_checked = time.monotonic(), False
+                log.info("%s: typed the security code", provider.key)
+                return
+            if answer["kind"] == "resend":
+                for frame in _frames(page):
+                    button = frame.evaluate_handle(_RESEND).as_element()
+                    if button is not None:
+                        _click_like_a_person(button)
+                        run.code_at, run.code_checked = 0.0, False
+                        log.info("%s: asked for a new code", provider.key)
+                        return
+        except Exception as exc:  # the page changed under it
+            log.info("%s: couldn't pass on your answer: %s", provider.key, type(exc).__name__)
+
+    problem = None
+    if challenge is not None and challenge.code is not None and run.code_at:
+        if _CODE_TURNED_DOWN.search(text):
+            problem = f"{provider.name} didn't take that code. Check it, or ask for a new one."
+        elif not run.code_checked and now - run.code_at > CODE_SETTLE:
+            # Still on the code long after it went in, and nothing said: Enter didn't send it.
+            run.code_checked = True
+            if _click_form_button(challenge.code):
+                log.info("%s: clicked the code's button", provider.key)
+    if challenge is not None and challenge.code is not None:
+        question: dict[str, Any] | None = {
+            "kind": "code",
+            "sent": run.sent_to,
+            "remember": remember,
+            "problem": problem,
+            "resend": True,
+        }
+    elif challenge is not None and challenge.choices:
+        question = {"kind": "choose", "choices": challenge.labels[:6], "remember": remember}
+    elif _APPROVE_ON_PHONE.search(text):
+        question = {"kind": "approve"}
+    else:
+        question = None
+    if question is not None:
+        run.ask(question)
+        run.needs_you(_code_note(provider), "")
+    else:
+        run.ask(None)
+        run.needs_you(_confirm_note(provider, with_you=True), "")
+
+
+def _bot_wall_note(provider: Provider) -> str:
+    return (
+        f"{provider.name}'s robot check turned Milestash away for now. It usually lets it through again "
+        "in a few hours; the next refresh tries again."
+    )
+
+
+def _code_note(provider: Provider) -> str:
+    return f"{provider.name} wants to confirm it's you, usually only the first time."
 
 
 @dataclass
@@ -1050,6 +1445,20 @@ class _Run:
     took_over: bool = False
     # When your last click or key reached the page.
     last_input: float = 0.0
+    # The browser, to go on in another tab when the site closes the one the run is on.
+    context: Any = None
+    watcher: "_TypingWatcher | None" = None
+    reopened: int = 0
+    # The site's "confirm it's you" step, while you sign in: what the app's window asks you, when
+    # the page last asked it, where the code went and when it went in.
+    question: dict[str, Any] | None = None
+    asked_at: float = 0.0
+    sent_to: str = ""
+    code_at: float = 0.0
+    code_checked: bool = False
+    # The pages where the app ticked "remember this device".
+    ticked: set[str] = dataclasses.field(default_factory=set)
+    page: Any = None
     _said: str = ""
 
     @property
@@ -1071,6 +1480,48 @@ class _Run:
             self._said = with_you_note
             self.view.say(with_you_note)
 
+    def follow(self, page):
+        """The page to go on with. When the site closed the one the run was on (United and American
+        did, right after taking the security code), that's its newest open tab, or else the balance
+        page opened again in a new one: by then the site usually counts you as signed in."""
+        if not page.is_closed():
+            return page
+        open_pages = [other for other in (self.context.pages if self.context else []) if not other.is_closed()]
+        if open_pages:
+            page = open_pages[-1]
+            log.info("%s: the site closed its page; going on in its other tab", self.provider.key)
+        else:
+            if self.context is None or self.reopened >= REOPEN_TRIES:
+                raise NeedsPerson(
+                    f"{self.provider.name}'s page closed before the sign-in finished. Click Sign in to try again."
+                )
+            self.reopened += 1
+            log.info("%s: the site closed its page; opening the balance page again", self.provider.key)
+            page = self.context.new_page()
+            try:
+                page.goto(self.provider.balance_url, wait_until="domcontentloaded")
+            except Exception as exc:
+                log.info("%s: couldn't open the balance page: %s", self.provider.key, type(exc).__name__)
+        _watch_page(page, self.provider)
+        if self.screen:
+            self.screen.attach(page)
+        if self.watcher:
+            self.watcher.attach(page)
+        return page
+
+    def ask(self, question: dict[str, Any] | None) -> None:
+        """Put the site's question in the app's window, or take it away once the page has stopped
+        asking it for a moment (a page reloading between steps doesn't count)."""
+        if self.view is None:
+            return
+        now = time.monotonic()
+        if question is not None:
+            self.question, self.asked_at = question, now
+            self.view.ask(question)
+        elif self.question is not None and now - self.asked_at > QUESTION_LINGERS:
+            self.question = None
+            self.view.ask(None)
+
     def wait(self, page, seconds: float) -> None:
         """Give the page time. While you sign in, your clicks and keys reach it meanwhile."""
         if self.screen is None:
@@ -1081,6 +1532,10 @@ class _Run:
             if kinds := self.screen.pump():
                 self.last_input = time.monotonic()
                 self.took_over = self.took_over or bool(kinds - {"scroll"})
+            if self.screen.answers:
+                # You answered the site's question in the app's window: act on it now.
+                self.last_input = time.monotonic()
+                return
             left = until - time.monotonic()
             if left <= 0:
                 return
@@ -1115,8 +1570,7 @@ def _sign_in_and_read(page, run: _Run) -> int:
         if run.view and run.view.stopped:
             log.info("%s: you stopped the sign-in", provider.key)
             raise NeedsPerson(f"You stopped the sign-in to {provider.name}. Click Sign in to try again.")
-        if page.is_closed():
-            raise NeedsPerson(f"{provider.name}'s page closed before the sign-in finished. Click Sign in to try again.")
+        page = run.page = run.follow(page)
         if run.with_you and now >= max(started, run.last_input) + PERSON_TIMEOUT:
             raise NeedsPerson(
                 f"The sign-in to {provider.name} timed out before it finished. Click Sign in to try again."
@@ -1192,16 +1646,31 @@ def _sign_in_and_read(page, run: _Run) -> int:
                     run.wait(page, POLL)
                     continue
             # The site asks to confirm it's you, like Chase's "Let's make sure it's you" (on its
-            # dashboard's own address). Only you can do that.
+            # dashboard's own address). Only you can do that: a refresh stops, and while you sign
+            # in the app puts the site's question in its own window.
+            asking = False
             if (
                 reading is None
                 and (login_tries or username_tries or run.with_you)
                 and time.monotonic() - max(submitted_at, username_at) > SETTLE
-                and _asks_who_you_are(page)
             ):
-                if not run.with_you:
-                    log.info("%s: the site asks to confirm it's you (the page: %s)", provider.key, _title(page))
-                run.needs_you(_confirm_note(provider, with_you=True), _confirm_note(provider, with_you=False))
+                text = _deep_text(page)
+                if _BOT_WALL.search(text):
+                    if not run.with_you:
+                        log.info("%s: the site's robot check turned the browser away", provider.key)
+                        raise FetchProblem(_bot_wall_note(provider))
+                    run.needs_you(f"{provider.name} is checking for robots. If it asks for something, do it below.", "")
+                asks = bool(_CONFIRM_ITS_YOU.search(text))
+                challenge = _challenge(page) if (asks or run.question or run.code_at) else None
+                if asks or (challenge is not None and challenge.anything):
+                    asking = True
+                    if not run.with_you:
+                        log.info("%s: the site asks to confirm it's you (the page: %s)", provider.key, _title(page))
+                    if not run.with_you:
+                        run.needs_you("", _confirm_note(provider, with_you=False))
+                    _answer_challenge(page, run, challenge, text)
+            if not asking:
+                run.ask(None)
             if at_balance_page:
                 looking_since = looking_since or time.monotonic()
                 looked = time.monotonic() - looking_since
@@ -1222,17 +1691,20 @@ def _sign_in_and_read(page, run: _Run) -> int:
                 # sign-in page or right on the account page, like United's.
                 cleared = username_tries < LOGIN_TRIES and now - username_at > RETRY_AFTER and _empty(fields.username)
                 if form_ready and (not username_tries or cleared):
-                    if _type_username(fields, credentials):
+                    if _type_username(fields, credentials, provider):
                         log.info("%s: submitted the username", provider.key)
                         username_tries += 1
                         username_at, nudged = time.monotonic(), False
                     run.wait(page, POLL * 2)
                     continue
-                if username_tries and not nudged and now - username_at > NUDGE_AFTER:
-                    # Enter didn't send it: click the form's Continue button, like you would.
+                if username_tries and not nudged and now - username_at > NUDGE_AFTER and not _empty(fields.username):
+                    # Still on the same box long after it went: press Enter in it once, like you would.
                     nudged = True
-                    if _click_form_button(fields.username):
-                        log.info("%s: clicked the form's button", provider.key)
+                    try:
+                        fields.username.press("Enter")
+                        log.info("%s: pressed Enter on the username", provider.key)
+                    except Exception:
+                        pass
             if not fields.typing and not on_site and time.monotonic() - last_visit > 8:
                 # Signed in, but the site landed somewhere else: go to the balance page. (A page with
                 # a box to type in, like a security code, is left alone.)
