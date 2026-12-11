@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
 
+from milestash.models import SyncStatus
 from milestash.providers import all_providers
 from milestash.services import accounts
 from milestash.services.dashboard import summarize_accounts
@@ -51,8 +52,8 @@ def refresh_now(request: Request, db: DbSession, user: CurrentUser):
     refresher = request.app.state.refresher
     if request.app.state.settings.auto_fetch:
         refresher.refresh_all(db, user.id)
-        rejected = [s.account for s in summarize_accounts(db, user.id) if s.account.sync_status == "login_rejected"]
+        rejected = [a.label for a in accounts.list_accounts(db, user.id) if a.sync_status == SyncStatus.LOGIN_REJECTED]
         if rejected:
-            names = ", ".join(account.label for account in rejected)
+            names = ", ".join(rejected)
             flash(request, f"Skipped {names}: the site didn't take the saved login. Click Sign in to sign in once.")
     return RedirectResponse("/", status_code=303)

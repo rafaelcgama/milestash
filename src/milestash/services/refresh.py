@@ -17,14 +17,15 @@ from sqlalchemy.orm import Session, sessionmaker
 from milestash import fetching
 from milestash.models import BalanceSource, LoyaltyAccount, SyncStatus, utcnow
 from milestash.providers import get_provider
-from milestash.security.vault import Vault
+from milestash.security.vault import Vault, VaultError
 from milestash.sign_in_view import SignInView
 
 from . import accounts, balances
 
 log = logging.getLogger(__name__)
 
-# Programs fetched at the same time. Each one runs its own Chrome, so keep it small.
+# Programs fetched at the same time. Each one runs its own Chrome, so keep it small. A refresh
+# waiting for you to finish signing in doesn't count, so the others don't wait on you too.
 MAX_PARALLEL = 3
 # What an account's id, and so its Chrome profile's folder name, looks like.
 _ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -38,6 +39,10 @@ class _Job:
 
 def can_fetch(account: LoyaltyAccount) -> bool:
     return account.credentials_encrypted is not None and get_provider(account.provider).supports_fetch
+
+
+def unreadable_login_note(name: str) -> str:
+    return f"Milestash can't read the saved login for {name}. Save the login again."
 
 
 class Refresher:
@@ -60,8 +65,10 @@ class Refresher:
         # Accounts with a fetch queued or running, and of those queued, the number of the job to run.
         self._waiting: set[str] = set()
         self._queued: dict[str, int] = {}
-        # Sign-ins shown in the app's window, by account, from the click until they end.
+        # Sign-ins shown in the app's window, by account, from the click until they end. Some are
+        # refreshes waiting for you to finish what the site asks (see _hold).
         self._views: dict[str, SignInView] = {}
+        self._held: set[str] = set()
         # Chrome profiles to delete once the fetch using them ends.
         self._forget: set[str] = set()
         # Accounts whose login changed during a fetch, to fetch again with the new one.
@@ -166,20 +173,34 @@ class Refresher:
             if view:
                 self._views[job.account_id] = view
             self._jobs.put((0 if job.with_person else 1, number, job))
-            self._workers = [worker for worker in self._workers if worker.is_alive()]
-            if len(self._workers) < MAX_PARALLEL:
-                worker = threading.Thread(target=self._work, name="milestash-refresh", daemon=True)
-                worker.start()
-                self._workers.append(worker)
+            if self._room():
+                self._start_worker()
             elif job.with_person:
                 # You're waiting for this one, so it gets a Chrome of its own instead of waiting
                 # for a refresh to end.
                 threading.Thread(target=self._work_once, name="milestash-sign-in", daemon=True).start()
         return True
 
+    def _room(self) -> bool:
+        """Whether there's room for one more Chrome, with the lock held."""
+        self._workers = [worker for worker in self._workers if worker.is_alive()]
+        return len(self._workers) - len(self._held) < MAX_PARALLEL
+
+    def _start_worker(self) -> None:
+        """With the lock held."""
+        worker = threading.Thread(target=self._work, name="milestash-refresh", daemon=True)
+        worker.start()
+        self._workers.append(worker)
+
     def _work(self) -> None:
         while True:
             self._take(self._jobs.get())
+            with self._lock:
+                # One started while a refresh waited for you ends once that refresh has.
+                self._workers = [worker for worker in self._workers if worker.is_alive()]
+                if len(self._workers) - len(self._held) > MAX_PARALLEL:
+                    self._workers.remove(threading.current_thread())
+                    return
 
     def _work_once(self) -> None:
         """Runs a sign-in beside the refreshes, then ends."""
@@ -221,6 +242,7 @@ class Refresher:
         finally:
             with self._lock:
                 self._waiting.discard(job.account_id)
+                self._held.discard(job.account_id)
                 view = self._views.pop(job.account_id, None)
                 self._forget_if_asked(job.account_id)
                 again = job.account_id in self._again
@@ -230,6 +252,21 @@ class Refresher:
             if again:
                 self._enqueue(_Job(job.account_id, with_person=False))
             self._jobs.task_done()
+
+    def _hold(self, account_id: str, name: str) -> SignInView | None:
+        """A refresh came to a step only you can do, like typing the code the site just sent. It
+        waits for you as a sign-in, which the app's pages show as waiting for you and open in the
+        window, and meanwhile the refreshes still waiting their turn don't wait for it. None if
+        the program's browser is being forgotten."""
+        view = SignInView(name)
+        with self._lock:
+            if account_id in self._forget or account_id in self._views:
+                return None
+            self._views[account_id] = view
+            self._held.add(account_id)
+            if self._queued and self._room():
+                self._start_worker()
+        return view
 
     def _forget_if_asked(self, account_id: str) -> None:
         """With the lock held, so no fetch starts on the profile meanwhile."""
@@ -251,12 +288,21 @@ class Refresher:
                 return False
             provider = get_provider(account.provider)
             login = account.credentials_encrypted
-            credentials = accounts.read_credentials(self._vault, account) or {}
+            try:
+                credentials = accounts.read_credentials(self._vault, account) or {}
+            except VaultError:
+                # Its key is gone, like after the database was copied over without settings.env.
+                log.warning("%s: the saved login can't be decrypted", provider.key)
+                self._finish(db, account, SyncStatus.ERROR, unreadable_login_note(provider.name))
+                return False
             # The site's sign-in from the last run that read the balance: the cookies that only
             # last while a browser stays open, which Chrome drops when it closes. Put back, a refresh
             # soon after a sign-in finds the site still signed in, and needs no login or code.
             # (Versions before 0.5 kept all the site's cookies here; they carry over the same way.)
-            old_state = accounts.read_session_state(self._vault, account) or {}
+            try:
+                old_state = accounts.read_session_state(self._vault, account) or {}
+            except VaultError:
+                old_state = {}  # a sign-in that can't be read is one the site asks for again
             rejected = account.sync_status == SyncStatus.LOGIN_REJECTED
         screenshot = self._screenshots_dir / f"{provider.key}.png" if self._screenshots_dir else None
 
@@ -280,6 +326,9 @@ class Refresher:
                 on_new_login=learned.update,
                 on_expirations=expirations.extend,
                 on_session=signed_in.extend,
+                # A refresh that comes to the site's "confirm it's you" waits there for you, so the
+                # code the site just sent is the one you type.
+                wait_for_you=None if view else lambda: self._hold(job.account_id, provider.name),
             )
         except Exception as exc:
             status, message = self._outcome(provider, exc)

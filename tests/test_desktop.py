@@ -101,6 +101,22 @@ def test_other_websites_cannot_send_the_window_anything(tmp_path):
         assert window.post(delete, data=form, headers=own, follow_redirects=False).status_code == 303
 
 
+def test_every_form_that_changes_something_needs_the_pages_token(client):
+    # Each one, including any added later: without the token, a page from anywhere could send it.
+    from milestash.web.deps import require_csrf
+    from milestash.web.routes import about, accounts, dashboard
+
+    account_id = link(client, "united")
+    routes = [route for module in (about, accounts, dashboard) for route in module.router.routes]
+    changes = [route for route in routes if route.methods - {"GET", "HEAD"}]
+    assert len(changes) > 10
+    for route in changes:
+        assert require_csrf in {dependency.call for dependency in route.dependant.dependencies}, route.path
+        path = route.path.replace("{account_id}", account_id)
+        assert client.post(path, data={"csrf_token": "guess"}).status_code == 403, route.path
+    assert client.get(f"/accounts/{account_id}").status_code == 200  # nothing changed
+
+
 def test_pages_run_only_the_apps_own_scripts():
     # Their content security policy blocks code written into a page, so none may creep back in.
     templates = Path(__file__).parents[1] / "src" / "milestash" / "web" / "templates"

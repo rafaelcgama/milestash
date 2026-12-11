@@ -7,6 +7,16 @@ Notable changes to Milestash. Versions follow [semantic versioning](https://semv
 ## [0.15.0] - 2026-12-10
 
 ### Added
+- A refresh that comes to a site's "confirm it's you" now waits there for you, for up to 10
+  minutes, instead of stopping. The program says **Waiting for you**, and **Continue signing in**
+  opens that same page in Milestash's window, so the code the site already sent is the one you
+  type. Before, the refresh stopped and **Confirm it's you** signed in again, which sent a second
+  code.
+- On a Mac, the program says so when macOS doesn't let Google Chrome run in the background, and
+  where to switch it on: **System Settings → General → Login Items & Extensions**, under
+  **Background App Activity**. macOS closes a hidden Chrome it doesn't allow there about 30
+  seconds after it starts, which cut off United's and American's sign-ins before the code went
+  in. The app looks before it types the login, so the site doesn't send a code for nothing.
 - Security codes are asked in Milestash's own window. When a site wants to confirm it's you, the
   sign-in shows its choices ("Text to \*\*\*\*\*\*\*60", "Email to ..."), then a box for the
   code, which your Mac can fill in from Messages. If the site turns a code down, the window says
@@ -27,11 +37,34 @@ Notable changes to Milestash. Versions follow [semantic versioning](https://semv
   is tried again only once, 8 seconds later; sent twice quickly, United answered "Something went
   wrong".
 - The card's button says **Confirm it's you** when that's what the site wants.
+- A security code is sent with the page's own **Verify** button, like a person would, instead of
+  Enter. American's code page has a box per digit and doesn't send on Enter, so the code sat
+  there and the window said "Checking…" for ever. If a site still sits on a code for 15 seconds,
+  the window says so and where to finish.
+- A site's own error message, like "Something went wrong", ends a run only once it has stayed on
+  the page for 10 seconds.
+- Milestash is for Macs for now: Windows is under construction, with no support, and the README
+  says so. A Windows build that fails no longer holds up a release; the Mac's .dmg decides.
+- Every pull request's checks also build the Mac app's .dmg, kept for 30 days, so a change can be
+  tried as an installed app before it's merged. The README says how, and how to share Milestash
+  with friends.
 
 ### Fixed
 - United and American signed in, took the security code and then said "page closed before the
-  sign-in finished". Those sites close their page right after the code; the app now goes on in
-  the site's other tab, or opens the balance page again, which is signed in by then.
+  sign-in finished", or "Couldn't reach". macOS had closed Chrome (see above). When Chrome closes
+  in the middle of a run, the program now says that. If a site itself closes its page, the app
+  goes on in the site's other tab, or opens the balance page again.
+- A balance of a trillion or more says it's too big, instead of "Enter a balance of zero or more."
+- A Chrome that fails to close at the end of a run no longer hides why the run ended.
+
+### Security
+- The saved login is typed only on the program's own site, the way Chrome fills a saved password
+  only on the site it was saved for. Before, a login form from another site, in a frame or on a
+  page a link or redirect brought up, could have received it.
+- On a Mac, the app's hidden Chrome now runs with Chrome's sandbox on, like your own Chrome, so a
+  page it opens is walled off from the rest of the Mac. Playwright, which starts it, turned the
+  sandbox off.
+- The Diagnostics log no longer keeps Chrome's error text when it can't put a site's sign-in back.
 
 ## [0.14.1] - 2026-11-07
 

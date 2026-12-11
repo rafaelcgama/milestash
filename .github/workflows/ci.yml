@@ -38,12 +38,34 @@ jobs:
       - name: Test
         run: uv run pytest
 
+  mac:
+    # The Mac app, built the way a release builds it: the tests, then Milestash.app and its .dmg.
+    # The .dmg is kept with each run for 30 days, so a pull request can be tried as an installed app
+    # before merging: open the run from the pull request's checks, then Summary > Artifacts.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Build the app and its .dmg
+        run: bash build_dmg.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Milestash-dmg
+          path: build/Milestash.dmg
+          if-no-files-found: error
+          retention-days: 30
+
   windows:
-    # The Windows app: the tests on Windows with its Google Chrome, then the app and its installer.
-    # Setup.exe is kept with each run for 30 days, so it can be tried before merging: open the run
-    # from the pull request's checks, then Summary > Artifacts.
+    # The Windows app, which is under construction: the tests on Windows with its Google Chrome,
+    # then the app and its installer. It shows what fails there but never blocks a pull request.
+    # Setup.exe is kept with each run for 30 days: open the run from the pull request's checks, then
+    # Summary > Artifacts.
     runs-on: windows-latest
     timeout-minutes: 45
+    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

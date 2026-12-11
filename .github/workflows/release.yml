@@ -1,7 +1,8 @@
 # Merging into main publishes a release when the version in pyproject.toml is new: this builds the
-# Mac app's .dmg and the Windows Setup.exe and attaches both. The installed app offers the one for
-# its computer under Check for Updates. If one build fails, nothing is published: fix it, or open
-# the run and click "Re-run failed jobs".
+# Mac app's .dmg and the Windows Setup.exe and attaches them. The installed app offers the one for
+# its computer under Check for Updates. The Mac app decides: if the .dmg fails, nothing is
+# published (fix it, or open the run and click "Re-run failed jobs"). Windows is under construction,
+# so a failed Setup.exe never holds the Mac release back; the release then goes out without it.
 name: Release
 
 on:
@@ -74,6 +75,8 @@ jobs:
     if: needs.version.outputs.new == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
+    # Under construction: its failure doesn't fail the release.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -89,7 +92,9 @@ jobs:
           retention-days: 7
 
   publish:
+    # Waits for both builds, then publishes whenever the .dmg was built, with Setup.exe if it was too.
     needs: [version, dmg, windows]
+    if: ${{ !cancelled() && needs.version.outputs.new == 'true' && needs.dmg.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

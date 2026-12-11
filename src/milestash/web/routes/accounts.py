@@ -9,6 +9,7 @@ from starlette.datastructures import FormData
 
 from milestash.models import BalanceSource, LoyaltyAccount, User
 from milestash.providers import Expiration, Provider, UnknownProvider, all_providers, get_provider
+from milestash.security.vault import VaultError
 from milestash.services import InvalidInput, accounts, balances
 from milestash.services.dashboard import AccountSummary, checked_at
 from milestash.services.refresh import can_fetch
@@ -108,7 +109,10 @@ def update_login(
     account = accounts.get_account(db, user.id, account_id)
     provider = get_provider(account.provider)
     credentials = _posted_credentials(form, provider)
-    before = accounts.read_credentials(vault, account) or {}
+    try:
+        before = accounts.read_credentials(vault, account) or {}
+    except VaultError:
+        before = {}  # the saved login can't be read anymore, which a new one fixes
     try:
         if not any(credentials.values()):
             raise InvalidInput("Fill in the login fields to save a new login.")
@@ -198,6 +202,8 @@ def sign_in_input(
         view.send(json.loads(events))
     except ValueError as exc:  # json's own errors are ValueErrors too
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    except RecursionError:  # lists in lists, too deep for json to read
+        raise HTTPException(status_code=400, detail="Not events.") from None
     return Response(status_code=204)
 
 
@@ -211,8 +217,7 @@ def stop_sign_in(request: Request, db: DbSession, user: CurrentUser, account_id:
 @router.post("/{account_id}/refresh", dependencies=[CsrfProtected])
 def refresh(request: Request, db: DbSession, user: CurrentUser, account_id: str):
     account = accounts.get_account(db, user.id, account_id)
-    if request.app.state.settings.auto_fetch:
-        request.app.state.refresher.refresh_one(account)
+    _fetch_out_of_sight(request, account)
     return RedirectResponse(f"/accounts/{account.id}", status_code=303)
 
 

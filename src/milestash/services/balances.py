@@ -27,8 +27,10 @@ def record_balance(
     """Put a balance in the program's history, which keeps changes rather than every look: the
     same balance as last time adds nothing, and a change on a day that already has one replaces it,
     so each day has at most one entry. Returns the history's newest entry."""
-    if not 0 <= balance < MAX_BALANCE:
+    if balance < 0:
         raise InvalidInput("Enter a balance of zero or more.")
+    if balance >= MAX_BALANCE:
+        raise InvalidInput("That balance is too big. Check the number.")
     for lot in expirations:
         if lot.amount is not None and not 0 < lot.amount <= balance:
             raise InvalidInput("The expiring amount must be more than zero and at most the balance.")

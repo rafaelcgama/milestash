@@ -12,6 +12,7 @@ and are gone when the sign-in ends. Nothing is written to disk or to the log.
 """
 
 import threading
+import time
 import unicodedata
 from collections import deque
 from typing import Any
@@ -57,6 +58,8 @@ class SignInView:
         # "open" while you sign in, then "done" (the balance was read) or "ended" (it wasn't).
         self._state = "open"
         self._stopped = False
+        # When the window first showed this sign-in (a time.monotonic()), 0 until it has.
+        self._opened_at = 0.0
 
     # The Chrome side.
 
@@ -113,6 +116,13 @@ class SignInView:
         with self._changed:
             return self._stopped
 
+    @property
+    def opened_at(self) -> float:
+        """When the window first showed this sign-in (a time.monotonic()), or 0 if it hasn't yet:
+        a refresh waiting for you waits longer until you've come."""
+        with self._changed:
+            return self._opened_at
+
     # The window side.
 
     @property
@@ -139,6 +149,7 @@ class SignInView:
         """Where the sign-in is, once something changed since the status whose version is `after`,
         or after `timeout` seconds. picture is the number of the newest picture (0 for none yet)."""
         with self._changed:
+            self._opened_at = self._opened_at or time.monotonic()
             self._changed.wait_for(lambda: self._version > after, timeout=timeout)
             return {
                 "version": self._version,

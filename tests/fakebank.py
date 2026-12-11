@@ -63,6 +63,13 @@ BALANCE_PAGES = {
         "<h1>Good Afternoon</h1><p>We can’t access your account information right now, but we’re working on it.</p>"
     ),
     "empty": "<h1>Rewards</h1><p>Total rewards balance</p>",
+    # Says something went wrong for a moment while it loads, then shows the balance.
+    "flashes_trouble": (
+        "<h1>Rewards</h1><p id=say></p><p id=box>Loading…</p><script>"
+        "setTimeout(() => {{ say.textContent = 'Something went wrong. Please try again.'; }}, 2500);"
+        "setTimeout(() => {{ say.textContent = ''; }}, 3500);"
+        "setTimeout(() => {{ box.textContent = '{balance:,} Miles'; }}, 4500);</script>"
+    ),
     # The balance box loads only once it's scrolled into view.
     "below": (
         "<h1>Rewards</h1><div style='height: 3000px'></div><p id=box>Loading…</p><script>"
@@ -89,6 +96,9 @@ class FakeBank:
         choices: bool = False,
         blocked: bool = False,
         stalls_after_code: bool = False,
+        digit_boxes: bool = False,
+        ignores_code: bool = False,
+        form_from_elsewhere: bool = False,
     ):
         self.two_step, self.in_iframe, self.balance, self.shows = two_step or sign_in_on_page, in_iframe, balance, shows
         self.sign_in_on_page, self.confirm_in_place, self.clears_form_once = (
@@ -115,9 +125,17 @@ class FakeBank:
         self.remembered = False
         # Like aa.com's robot check: every sign-in is turned away with Akamai's "Access Denied".
         self.blocked = blocked
-        # After the right code, the page says "Signing you in…" and goes nowhere: what United's
-        # page did before it closed.
+        # After the right code, the page says "Signing you in…" and goes nowhere.
         self.stalls_after_code = stalls_after_code
+        # Like American's code page: one box per digit, no form, so Enter sends nothing, and a
+        # Verify button that's a web component, its word slotted into a button in its shadow.
+        self.digit_boxes = digit_boxes
+        # With digit_boxes, a Verify button that does nothing.
+        self.ignores_code = ignores_code
+        # The sign-in page shows its form in a frame from another site: the same server, reached
+        # by the computer's other name (localhost), as if an ad or a widget showed a login form.
+        self.form_from_elsewhere = form_from_elsewhere
+        self.forms_shown = 0
 
     async def _note_browser(self, request: Request, call_next):
         self.user_agents.append(request.headers.get("user-agent", ""))
@@ -161,12 +179,16 @@ class FakeBank:
         return page(BALANCE_PAGES[self.shows].format(balance=self.balance) + (newsletter if self.newsletter else ""))
 
     async def signin(self, request: Request):
+        if self.form_from_elsewhere and request.method == "GET":
+            form = f"http://localhost:{request.url.port}/signin/form"
+            return page(f"<h1>Sign in</h1><iframe src='{form}' width=500 height=400></iframe>")
         if self.in_iframe and request.method == "GET":
             return page("<h1>Sign in</h1><iframe src='/signin/form' width=500 height=400></iframe>")
         return await self.signin_form(request)
 
     async def signin_form(self, request: Request):
         if request.method == "GET":
+            self.forms_shown += 1
             return page(self._form())
         form = await request.form()
         username = form.get("username", "")
@@ -212,6 +234,24 @@ class FakeBank:
                 "<form method=post action='/verify/send'><button name=to value=text>Text to *******60</button>"
                 "<button name=to value=email>Email to RA****@EXAMPLE.COM</button></form>"
                 "<a href='/help'>Call us</a>"
+            )
+        if request.method == "GET" and self.digit_boxes:
+            self.codes_asked += 1
+            boxes = "".join(f"<input maxlength=1 inputmode=numeric aria-label='Digit {n}'>" for n in range(1, 7))
+            return page(
+                "<h1>Enter verification code</h1><p>We sent a verification code to *******60</p>"
+                f"<p>6 digit verification code</p><div id=boxes>{boxes}</div>"
+                "<fake-button id=verify>Verify</fake-button><button type=button>Try another way</button><script>"
+                "customElements.define('fake-button', class extends HTMLElement { constructor() { super();"
+                " this.attachShadow({mode: 'open'}).innerHTML = '<button><slot></slot></button>'; } });"
+                "const boxes = [...document.querySelectorAll('#boxes input')];"
+                "boxes.forEach((box, i) => box.addEventListener('input', () => {"
+                " if (box.value && boxes[i + 1]) boxes[i + 1].focus(); }));"
+                f"verify.addEventListener('click', () => {{ if ({str(self.ignores_code).lower()}) return;"
+                " const form = document.createElement('form');"
+                " form.method = 'post'; form.action = '/verify'; const code = document.createElement('input');"
+                " code.name = 'code'; code.value = boxes.map((box) => box.value).join('');"
+                " form.append(code); document.body.append(form); form.submit(); });</script>"
             )
         if request.method == "GET":
             self.codes_asked += 1

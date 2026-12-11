@@ -2,11 +2,13 @@ import base64
 import glob
 import json
 import os
+import subprocess
+import time
 
 import pytest
 from fakebank import CODE, PASSWORD, USERNAME, FakeBank, serve
 
-from milestash import fetching
+from milestash import fetching, system
 from milestash.providers import Provider
 from milestash.sign_in_view import SignInView
 
@@ -121,6 +123,67 @@ def test_after_one_security_code_refreshes_need_nothing(site, tmp_path, options)
     assert fetch(provider, profile) == 61000
     assert bank.codes_asked == 2
     assert bank.searches == []  # the search box never got the username
+
+
+@needs_browser
+def test_the_login_is_never_typed_into_another_sites_form(site, tmp_path, monkeypatch):
+    # Like Chrome's own password manager, which fills a password only on the site it was saved
+    # for: a login form from somewhere else, in a frame or on a page a link brought up, gets nothing.
+    monkeypatch.setattr(fetching, "QUIET_TIMEOUT", 8)
+    bank, provider = site(form_from_elsewhere=True)
+    with pytest.raises(fetching.NeedsPerson, match="Click Sign in"):
+        fetch(provider, tmp_path / "profile")
+    assert bank.forms_shown and bank.logins == 0
+
+
+def test_a_site_is_its_own_name_under_names_anyone_can_have():
+    assert fetching._site("https://secure07c.chase.com/web/auth/dashboard") == "chase.com"
+    assert fetching._site("https://www.smiles.com.br/home") == "smiles.com.br"
+    assert fetching._site("https://www.example.co.uk/") == "example.co.uk"
+    assert fetching._same_site("https://login.aa.com/login", "https://www.aa.com/aadvantage-program")
+    assert not fetching._same_site("https://phish.com.br/login", "https://www.smiles.com.br/home")
+    assert not fetching._same_site("https://chase.com.evil.example/", "https://secure.chase.com/")
+
+
+def test_the_macs_chrome_keeps_its_sandbox(monkeypatch):
+    # Playwright starts Chrome with --no-sandbox unless told otherwise; the app's Chrome opens bank
+    # sites and their ads, so each page stays walled off from the Mac.
+    monkeypatch.setattr(system, "on_mac", lambda: True)
+    monkeypatch.setattr(fetching, "this_screen", lambda: None)
+    monkeypatch.setattr(fetching, "chrome_user_agent", lambda: None)
+    assert fetching._launch_options()["chromium_sandbox"] is True
+
+
+def test_chrome_that_wont_close_never_hides_why_the_run_ended(tmp_path):
+    class Page:
+        def on(self, *_):
+            pass
+
+        def goto(self, *_, **__):
+            raise fetching.FetchProblem("The site is down.")
+
+    class Context:
+        pages = [Page()]
+
+        def close(self):
+            raise RuntimeError("Target closed")
+
+    class Playwright:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    class Site(Provider):
+        key = name = program = "fake"
+        unit = "miles"
+        balance_url = "https://bank.invalid/account"
+        balance_patterns = (r"(\d[\d,]*)\s*miles\b",)
+
+    playwright = Playwright()
+    with pytest.raises(fetching.FetchProblem, match="The site is down"):
+        fetching.fetch_balance(Site(), LOGIN, tmp_path, launcher=lambda _: (playwright, Context()))
+    assert playwright.stopped
 
 
 @needs_browser
@@ -691,9 +754,46 @@ def test_a_code_the_site_turns_down_is_said_and_can_be_typed_again(site, tmp_pat
 
 
 @needs_browser
+def test_a_code_in_one_box_per_digit_is_sent_with_the_pages_button(site, tmp_path, caplog):
+    # Like American: a box per digit, Enter sends nothing, and Verify is a web component.
+    bank, provider = site(digit_boxes=True)
+    with caplog.at_level("INFO", logger="milestash.fetching"):
+        balance, _ = sign_in(provider, tmp_path / "profile", you=answer_in_the_window)
+    assert balance == 52300
+    assert bank.codes_asked == 1
+    assert CODE not in caplog.text
+
+
+@needs_browser
+def test_a_code_the_site_sits_on_is_said_in_the_window(site, tmp_path, monkeypatch):
+    # The window doesn't say "Checking…" for ever: it says where to finish instead.
+    monkeypatch.setattr(fetching, "CODE_STUCK", 2)
+    bank, provider = site(digit_boxes=True, ignores_code=True)
+    problems, sent = [], []
+
+    def you(view):
+        def look(page):
+            question = view.status()["question"]
+            if not question:
+                return
+            if question.get("problem"):
+                problems.append(question["problem"])
+                view.stop()
+            elif question["kind"] == "code" and not sent:
+                sent.append(CODE)
+                view.send([{"kind": "code", "code": CODE}])
+
+        return look
+
+    with pytest.raises(fetching.NeedsPerson, match="You stopped the sign-in"):
+        sign_in(provider, tmp_path / "profile", you=you)
+    assert problems[0] == "fake hasn't taken the code yet. Click Show fake's page instead, and finish there."
+
+
+@needs_browser
 def test_a_page_the_site_closes_after_the_code_is_opened_again(site, tmp_path, caplog):
-    # United and American closed their page right after taking the code. The sign-in went through,
-    # so the balance page, opened again, shows the balance.
+    # A site that closes its page right after taking the code: the sign-in went through, so the
+    # balance page, opened again, shows the balance.
     bank, provider = site(choices=True, stalls_after_code=True)
 
     def you(view):
@@ -740,3 +840,170 @@ def test_a_robot_check_is_said_plainly(site, tmp_path):
     with pytest.raises(fetching.FetchProblem, match="robot check turned Milestash away"):
         fetch(provider, tmp_path / "profile")
     assert bank.logins == 1
+
+
+def waits_for_you(views, provider):
+    """A refresh's way to wait for you (see fetch_balance): a view of its own, kept in views."""
+
+    def wait_for_you():
+        views.append(SignInView(provider.name))
+        return views[-1]
+
+    return wait_for_you
+
+
+def when_you_come(views, you):
+    """Plays you in the window of the refresh that waits for you, once it waits."""
+    played = []
+
+    def look(page):
+        if views and not played:
+            played.append(you(views[0]))
+        if played:
+            played[0](page)
+
+    return look
+
+
+@needs_browser
+@pytest.mark.parametrize(("options", "you"), [({}, type_code), ({"choices": True}, answer_in_the_window)])
+def test_a_refresh_that_needs_a_code_waits_for_you_and_sends_no_second_one(site, tmp_path, caplog, options, you):
+    # Like United, the site texts a code as soon as the refresh signs in (or like American, asks
+    # where to send it). The refresh keeps that page and waits for you, and you type that very
+    # code: one login, one code. Clicking Sign in instead would sign in again, for a second code.
+    bank, provider = site(**options)
+    views: list[SignInView] = []
+    with caplog.at_level("INFO", logger="milestash.fetching"):
+        balance = fetch(
+            provider,
+            tmp_path / "profile",
+            wait_for_you=waits_for_you(views, provider),
+            while_waiting=when_you_come(views, you),
+        )
+    assert balance == 52300
+    assert len(views) == 1 and views[0].picture()
+    assert bank.logins == 1 and bank.codes_asked == 1
+    assert "keeping the page open for you" in caplog.text
+
+
+@needs_browser
+def test_a_refresh_no_one_comes_for_stops_and_says_to_sign_in(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(fetching, "WAIT_FOR_YOU", 3)
+    bank, provider = site()
+    views: list[SignInView] = []
+    started = time.monotonic()
+    with pytest.raises(fetching.NeedsPerson, match="Click Sign in to do it"):
+        fetch(provider, tmp_path / "profile", wait_for_you=waits_for_you(views, provider))
+    assert time.monotonic() - started >= 3
+    # While it waited, it said what the site wants, for the window.
+    assert views[0].note == "fake wants to confirm it's you, usually only the first time."
+
+    # With nowhere to show the page, the refresh stops right away, as it always did.
+    with pytest.raises(fetching.NeedsPerson, match="Click Sign in to do it"):
+        fetch(provider, tmp_path / "profile", wait_for_you=lambda: None)
+
+
+@needs_browser
+def test_chrome_closing_under_a_sign_in_is_said_plainly(site, tmp_path, monkeypatch):
+    bank, provider = site()
+
+    def chrome_closes(view):
+        def you(page):
+            if bank.codes_asked:
+                page.context.new_cdp_session(page).send("Browser.close")
+
+        return you
+
+    with pytest.raises(fetching.FetchProblem, match="^Chrome closed before fake finished. Try again.$"):
+        sign_in(provider, tmp_path / "profile", you=chrome_closes)
+
+    # macOS closed it: Google Chrome isn't allowed in the background. The message says where to
+    # switch it on.
+    monkeypatch.setattr(fetching, "macos_stops_chrome", lambda since: True)
+    with pytest.raises(fetching.FetchProblem, match="switched off under Background App Activity"):
+        sign_in(provider, tmp_path / "profile", you=chrome_closes)
+
+
+@needs_browser
+def test_macos_stopping_chrome_is_said_before_any_login_goes_in(site, tmp_path, monkeypatch):
+    # macOS closes a hidden Chrome it doesn't allow in the background about 30 seconds after it
+    # starts, too soon to type a code. So the run stops before the site sends one.
+    monkeypatch.setattr(fetching, "chrome_may_be_stopped", lambda: True)
+    monkeypatch.setattr(fetching, "BACKGROUND_CHECK", 0)
+    looked = []
+    monkeypatch.setattr(fetching, "macos_stops_chrome", lambda since: looked.append(since) or True)
+    bank, provider = site()
+    with pytest.raises(fetching.FetchProblem) as stopped:
+        fetch(provider, tmp_path / "profile")
+    assert str(stopped.value) == (
+        "macOS closes Chrome before fake can finish, because Google Chrome is switched off under Background "
+        "App Activity. Switch it on in System Settings → General → Login Items & Extensions, then try again."
+    )
+    assert bank.logins == 0 and bank.codes_asked == 0
+    assert len(looked) == 1
+
+
+@needs_browser
+def test_an_error_that_comes_and_goes_is_not_the_end(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(fetching, "TROUBLE_GRACE", 2)
+    bank, provider = site(shows="flashes_trouble")
+    bank.trusted.add("known-mac")
+    cookies = [{"name": "device", "value": "known-mac", "domain": "127.0.0.1", "path": "/"}]
+    assert fetch(provider, tmp_path / "profile", seed_cookies=cookies) == 52300
+
+
+@pytest.mark.parametrize(
+    ("said", "stops"),
+    [
+        (
+            'loginwindow[33103:21dc635] [com.apple.launchservices:quitsupport] askBTM: app=0x0-0x180e70cf "Google '
+            'Chrome" BTM said this application is not allowed to run background processes.',
+            True,
+        ),
+        (
+            'application: app=0x0-0x180e70cf "Google Chrome" tranitioned to non-foreground, and is not allowed to run '
+            "in the background, so scheduling a check and will likely kill it soon.",
+            True,
+        ),
+        (
+            'askBTM: app=0x0-0x181000e8 "Google Chrome" is already allowed to run in the background by BTM.',
+            False,
+        ),
+        (
+            'application: app=0x0-0x180e70cf "Google Chrome" transitioned to non-foreground, but is already '
+            "affirmitively allowed, so ignoring it.",
+            False,
+        ),
+        (
+            'askBTM: app=0x0-0x180ec0d4 "Google Chrome for Testing" is unknown to BTM, and so temporarily allowed to '
+            "run in the background, because record not found.",
+            None,
+        ),
+        ("", None),
+    ],
+)
+def test_what_macos_says_about_hidden_chrome(said, stops):
+    assert fetching.background_verdict(said) is stops
+
+
+def test_macos_is_asked_once_in_a_while(monkeypatch):
+    monkeypatch.delenv("MILESTASH_BROWSER_PATH", raising=False)
+    monkeypatch.setattr(fetching.system, "on_mac", lambda: True)
+    monkeypatch.setattr(fetching, "_background_ok_until", 0.0)
+    asked = []
+    said = 'askBTM: app=0x0-0x1 "Google Chrome" BTM said this application is allowed to run background processes.'
+
+    def log_show(command, **options):
+        asked.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=said, stderr="")
+
+    monkeypatch.setattr(fetching.subprocess, "run", log_show)
+    assert fetching.chrome_may_be_stopped()
+    assert fetching.macos_stops_chrome(time.time()) is False
+    assert asked[0][:2] == ["/usr/bin/log", "show"]
+    assert asked[0][-1] == 'process == "loginwindow" AND eventMessage CONTAINS "Google Chrome"'
+    assert not fetching.chrome_may_be_stopped()  # a yes is trusted for a while
+
+    said = said.replace("is allowed", "is not allowed")
+    assert fetching.macos_stops_chrome(time.time()) is True
+    assert fetching.chrome_may_be_stopped()  # a no never is: you may switch Chrome on any time

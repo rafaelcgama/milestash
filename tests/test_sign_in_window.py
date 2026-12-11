@@ -61,9 +61,10 @@ def test_you_sign_in_from_the_apps_window(settings, monkeypatch):
             window.fill("input[name=credential_password]", PASSWORD)
             window.get_by_role("button", name="Link").click()
 
-            # The refresh after linking shows nothing and stops at the code request.
+            # The refresh after linking shows nothing: it comes to the code request and waits there
+            # for you, so the page you open is the one that asked.
             window.goto(f"{app_url}/")
-            window.get_by_role("button", name="Confirm it's you").click(timeout=60_000)
+            window.get_by_role("link", name="Continue signing in").click(timeout=60_000)
             window.wait_for_url("**/sign-in?back=dashboard")
 
             # The site's question, in the app's own boxes: "Get a text" or "Get a call".

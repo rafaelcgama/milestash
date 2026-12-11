@@ -7,11 +7,12 @@ the first sign-in it usually skips the security code.
 Chrome always runs in its hidden mode: no window, nothing in the Dock or the taskbar. A refresh
 types the saved login itself, a key at a time like a person, on whichever page the site shows it.
 When the site wants something only you can give, like a code texted to your phone, the refresh
-stops and the app says so; nothing pops up. When you click Sign in, the same hidden Chrome signs
-in and the app shows its page in Milestash's own window (see sign_in_view), where you finish
-what the site asks. Sites that tell a Chrome window from hidden Chrome then know the browser that
-refreshes, not a window it never uses. If the site turned the saved login down and you signed in
-with another, the app keeps the one that worked.
+keeps that page open for a while and the app says it's waiting for you; nothing pops up. When you
+click to finish (or Sign in), the app shows the hidden Chrome's page in Milestash's own window
+(see sign_in_view), where you finish what the site asks, with the code it already sent. Sites
+that tell a Chrome window from hidden Chrome then know the browser that refreshes, not a window
+it never uses. If the site turned the saved login down and you signed in with another, the app
+keeps the one that worked.
 """
 
 import base64
@@ -24,6 +25,8 @@ import plistlib
 import random
 import re
 import secrets
+import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,6 +43,10 @@ log = logging.getLogger(__name__)
 
 # How long a sign-in you opened waits for you, counted from your last click or key.
 PERSON_TIMEOUT = 5 * 60
+# How long a refresh that reached the site's "confirm it's you" keeps that page open for you to
+# come and finish, before it stops and says to click Sign in. Coming shows this very page, so the
+# code the site already sent still works and it sends no second one. Codes last about 10 minutes.
+WAIT_FOR_YOU = 10 * 60
 # How long a refresh tries before it stops and says the site needs you.
 QUIET_TIMEOUT = 60
 # After the login is submitted, how long a refresh waits for the balance page before deciding the
@@ -47,9 +54,15 @@ QUIET_TIMEOUT = 60
 CHALLENGE_GRACE = 20
 # How long the balance page gets to show the number before the run gives up.
 READ_TIMEOUT = 45
-# How long a site's own error message ("we can't access your account right now") has to stay up
-# before the run stops and passes it on.
+# How long a site's own error message ("we can't access your account right now") has to stay on
+# the page before the run stops and passes it on. One that comes and goes doesn't count.
 TROUBLE_GRACE = 10
+# How long after Chrome starts macOS has said in its log whether Chrome may run without a window
+# (it takes about 2 seconds; see macos_stops_chrome), how long a "yes" is trusted before it's
+# looked up again, and how long the lookup may take.
+BACKGROUND_CHECK = 4.0
+BACKGROUND_OK_FOR = 30 * 60
+LOG_TIMEOUT = 10
 # A balance counts once it reads the same twice this far apart: some pages count up to it or show
 # a placeholder first.
 STEADY = 1.0
@@ -89,8 +102,11 @@ QUESTION_LINGERS = 4
 # After a code went in, how long the page has before the run looks for "that code is wrong", and
 # before it clicks the form's button too, when Enter didn't send it.
 CODE_SETTLE = 3
+# How long the page may sit on a code that went in before the app's window says the site hasn't
+# taken it, so you can finish on the site's own page instead of waiting.
+CODE_STUCK = 15
 # How many times one sign-in opens the balance page again in a new tab when the site closed the
-# one it was on, as United and American did right after their security code.
+# one it was on.
 REOPEN_TRIES = 2
 # Chrome's window, out of sight. Wider than tall, so the page fits the app's window as you sign in.
 WINDOW_SIZE = (1200, 760)
@@ -168,15 +184,26 @@ _FORM_BUTTON = r"""
   const words = /^\s*(continue|next|sign\s*in|log\s*in|log\s*on|submit|verify|confirm|done)\s*$/i;
   const deep = (root) => {
     const found = [...root.querySelectorAll("button, input[type=submit], input[type=button], [role=button]")];
-    for (const element of root.querySelectorAll("*")) if (element.shadowRoot) found.push(...deep(element.shadowRoot));
+    for (const element of root.querySelectorAll("*")) {
+      // A web component that is a button, like <adc-button>Verify</adc-button>.
+      if (element.localName.includes("-") && element.localName.includes("button")) found.push(element);
+      if (element.shadowRoot) found.push(...deep(element.shadowRoot));
+    }
     return found;
   };
+  // A button's words. One inside a web component often only shows the words the component was
+  // given (a <slot>), which are the component's own.
+  const name = (button) => {
+    const own = button.innerText || button.value || button.getAttribute("aria-label") || "";
+    const host = button.getRootNode().host;
+    return own.trim() || !host ? own : host.innerText || host.getAttribute("aria-label") || "";
+  };
+  const disabled = (button) => button.disabled || button.getAttribute("aria-disabled") === "true";
   // The box around an element, stepping out of a web component to the element that holds it.
   const up = (node) => node.parentElement || node.getRootNode().host;
   for (let box = up(field); box; box = up(box)) {
     for (const button of deep(box)) {
-      const name = button.innerText || button.value || button.getAttribute("aria-label") || "";
-      if (words.test(name) && !button.disabled && button.getClientRects().length) return button;
+      if (words.test(name(button)) && !disabled(button) && button.getClientRects().length) return button;
     }
   }
   return null;
@@ -495,6 +522,10 @@ def _launch_options() -> dict[str, Any]:
         "no_viewport": True,
         # Nothing a site offers for download is saved.
         "accept_downloads": False,
+        # Chrome's sandbox walls each page off from the rest of the Mac, as in your own Chrome
+        # (Playwright turns it off unless asked). The Windows app is left as it was for now, and
+        # Linux only runs the tests, whose Chrome can't use it on CI's Ubuntu or as root.
+        "chromium_sandbox": system.on_mac(),
     }
     # The same screen and browser a site sees in a window on this computer.
     if screen := this_screen():
@@ -654,6 +685,75 @@ def quiet_profile(profile: Path) -> None:
         log.info("Couldn't turn off Chrome's prompts: %s", exc)
 
 
+# Until when macOS is trusted to let Chrome run without a window, after its log last said so (a
+# time.monotonic(); see chrome_may_be_stopped).
+_background_lock = threading.Lock()
+_background_ok_until = 0.0
+
+
+def macos_stops_chrome(since: float) -> bool | None:
+    """Whether macOS closes the hidden Chrome about 30 seconds after it starts. It does when Google
+    Chrome is switched off under Background App Activity in System Settings (General → Login Items
+    & Extensions): a Chrome with no window counts as an app running in the background, and macOS
+    closes it. Read from what macOS's log said about Chrome since `since` (a time.time()): True or
+    False once it said either, None if it said nothing (yet), and None away from a Mac's own Google
+    Chrome. Reading the log needs no permission."""
+    if not system.on_mac() or os.environ.get("MILESTASH_BROWSER_PATH") or since <= 0:
+        return None
+    start = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since - 1))
+    predicate = 'process == "loginwindow" AND eventMessage CONTAINS "Google Chrome"'
+    command = ["/usr/bin/log", "show", "--style", "compact", "--info", "--start", start, "--predicate", predicate]
+    try:
+        said = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=LOG_TIMEOUT, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        log.info("Couldn't read what macOS said about Chrome: %s", type(exc).__name__)
+        return None
+    stops = background_verdict(said)
+    _remember_background(stops)
+    return stops
+
+
+def background_verdict(said: str) -> bool | None:
+    """What these lines of macOS's log say about letting Google Chrome run without a window, as
+    macos_stops_chrome gives it. The line to look for: 'askBTM: app=... "Google Chrome" BTM said
+    this application is not allowed to run background processes.' (Chrome for Testing goes by its
+    own name.)"""
+    verdict = None
+    for line in said.splitlines():
+        if '"Google Chrome" ' not in line or "allowed" not in line:
+            continue
+        if "not allowed" in line:
+            return True
+        verdict = False
+    return verdict
+
+
+def chrome_may_be_stopped() -> bool:
+    """Whether it's worth asking macos_stops_chrome: on a Mac's own Google Chrome, unless macOS
+    said a short while ago that Chrome may run without a window."""
+    if not system.on_mac() or os.environ.get("MILESTASH_BROWSER_PATH"):
+        return False
+    with _background_lock:
+        return time.monotonic() >= _background_ok_until
+
+
+def _remember_background(stops: bool | None) -> None:
+    global _background_ok_until
+    with _background_lock:
+        _background_ok_until = time.monotonic() + BACKGROUND_OK_FOR if stops is False else 0.0
+
+
+def _chrome_closed(context) -> bool:
+    """Whether the hidden Chrome is gone: closed, or crashed, under the run."""
+    try:
+        context.cookies("https://milestash.invalid/")
+    except Exception:
+        return True
+    return False
+
+
 def find_balance(text: str, patterns: tuple[str, ...]) -> int | None:
     for pattern in patterns:
         for match in re.finditer(pattern, text, re.IGNORECASE):
@@ -752,15 +852,17 @@ def _username_rank(field: dict[str, str]) -> int | None:
     return 3
 
 
-def _fields(page, sign_in_page: bool) -> _Fields:
-    """The visible login boxes. A box counts as the username when it says so (by its label, like
-    United's "Email or MileagePlus number" on its account page), or, for any text box, when it sits
-    next to a password box or on a sign-in page. Search boxes never count."""
+def _fields(page, sign_in_page: bool, site_url: str) -> _Fields:
+    """The visible login boxes on the program's own site (site_url's). A box counts as the username
+    when it says so (by its label, like United's "Email or MileagePlus number" on its account page),
+    or, for any text box, when it sits next to a password box or on a sign-in page. Search boxes
+    never count."""
     found = _Fields()
     for frame in _frames(page):
         boxes = frame.locator("input")
         try:
             described = boxes.evaluate_all(_FIELDS)
+            url = frame.url
         except Exception:  # frames come and go while a page loads
             continue
         password = next((field for field in described if field["type"] == "password"), None)
@@ -774,6 +876,11 @@ def _fields(page, sign_in_page: bool) -> _Fields:
             field["type"] in {*_TEXT_TYPES, "number"} and not _SEARCH_WORDS.search(field["about"])
             for field in described
         )
+        if not _same_site(url, site_url):
+            # The saved login is only ever typed on the program's own site, the way Chrome fills a
+            # saved password only on the site it was saved for: never on a page or frame from
+            # somewhere else that a link, an ad or a redirect brought up.
+            continue
         if found.password is None and found.username is None and (password or username is not None):
             found.password = boxes.nth(password["index"]) if password else None
             found.username = boxes.nth(username) if username is not None else None
@@ -859,9 +966,8 @@ def _deep_text(page) -> str:
     return "\n".join(parts)
 
 
-def _asks_who_you_are(page) -> bool:
-    """Whether the page asks to confirm it's you, like Chase's "Let's make sure it's you"."""
-    return bool(_CONFIRM_ITS_YOU.search(_deep_text(page)))
+# Names under a country's code that anyone can have a site beneath, like com.br or co.uk.
+_SHARED_NAMES = frozenset({"ac", "co", "com", "edu", "gov", "net", "org"})
 
 
 def _where(url: str) -> str:
@@ -871,11 +977,14 @@ def _where(url: str) -> str:
 
 
 def _site(url: str) -> str:
-    """The site a page belongs to: secure07c.chase.com and secure.chase.com are both chase.com."""
+    """The site a page belongs to: secure07c.chase.com and secure.chase.com are both chase.com, and
+    www.smiles.com.br is smiles.com.br (anyone can have a site under com.br, so that's no site)."""
     host = urlsplit(url).hostname or ""
     if "." not in host or host.replace(".", "").isdigit():  # localhost or an IP address, in tests
         return host
-    return ".".join(host.split(".")[-2:])
+    labels = host.split(".")
+    shared = len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in _SHARED_NAMES
+    return ".".join(labels[-3:] if shared else labels[-2:])
 
 
 def _same_site(url: str, target: str) -> bool:
@@ -994,6 +1103,7 @@ def fetch_balance(
     on_new_login: Callable[[dict[str, str]], None] | None = None,
     on_expirations: Callable[[list[Expiration]], None] | None = None,
     on_session: Callable[[list[dict[str, Any]]], None] | None = None,
+    wait_for_you: Callable[[], SignInView | None] | None = None,
 ) -> int:
     """Sign in if needed and read the balance, in hidden Chrome with the program's profile folder.
 
@@ -1003,6 +1113,11 @@ def fetch_balance(
     saved login (unless type_login is off, when the site already turned it down) and the view says
     what the site wants from you. If the site turned the saved login down and you signed in with
     another, on_new_login gets the one that worked.
+
+    wait_for_you lets a refresh wait for you instead of stopping: when the site wants something
+    only you can give, like the code it just texted you, the refresh asks it for a view and from
+    then on runs as if you had clicked Sign in, on the very page that sent the code. It waits up
+    to WAIT_FOR_YOU for you to open the view; None from wait_for_you, and it stops as before.
 
     while_waiting is called on each look at the page while you sign in (tests use it to play you).
     seed_cookies are put back in the profile: the site's sign-in from the last run (see on_session),
@@ -1014,29 +1129,47 @@ def fetch_balance(
     if not provider.supports_fetch:
         raise FetchProblem(f"Automatic fetching isn't available for {provider.name} yet.")
     assert provider.balance_url
+    launched = time.time()
     playwright, context = launcher(profile)
     try:
         if seed_cookies:
             try:
                 context.add_cookies(seed_cookies)
             except Exception as exc:
-                log.info("%s: couldn't carry over the saved cookies: %s", provider.key, exc)
+                log.info("%s: couldn't carry over the saved cookies: %s", provider.key, type(exc).__name__)
         page = context.pages[0] if context.pages else context.new_page()
         watcher = _TypingWatcher(context, page) if view else None
         screen = _Screen(context, page, view) if view else None
-        run = _Run(provider, credentials, view, screen, type_login, while_waiting, context=context, watcher=watcher)
+        run = _Run(
+            provider,
+            credentials,
+            view,
+            screen,
+            type_login,
+            while_waiting,
+            context=context,
+            watcher=watcher,
+            wait_for_you=wait_for_you,
+            launched_at=launched,
+        )
         run.page = page
         _watch_page(page, provider)
         if view and not type_login:
             # The site turned the saved login down on the last refresh: you sign in this time.
             run.needs_you(_rejected_note(provider), "")
-        page.goto(provider.balance_url, wait_until="domcontentloaded")
         try:
+            page.goto(provider.balance_url, wait_until="domcontentloaded")
             balance = _sign_in_and_read(page, run)
         except FetchProblem:
             if screenshot_to and not run.page.is_closed():
                 _screenshot(run.page, screenshot_to)
             raise
+        except Exception as exc:
+            if not _chrome_closed(context):
+                raise
+            # Chrome itself went away, not just the site's page: say why, if macOS says.
+            log.info("%s: Chrome closed (%s)", provider.key, type(exc).__name__)
+            raise FetchProblem(_closed_note(provider, launched)) from None
         page = run.page
         if on_expirations:
             try:
@@ -1053,14 +1186,16 @@ def fetch_balance(
                 on_session(_session_cookies(context, provider.balance_url))
             except Exception as exc:  # the balance is what matters
                 log.info("%s: couldn't keep the sign-in: %s", provider.key, type(exc).__name__)
-        if watcher and on_new_login and (run.rejected or not type_login):
-            if typed := watcher.login(credentials):
+        if run.watcher and on_new_login and (run.rejected or not type_login):
+            if typed := run.watcher.login(credentials):
                 log.info("%s: keeping the login you signed in with", provider.key)
                 on_new_login(typed)
         return balance
     finally:
         try:
             context.close()
+        except Exception as exc:  # Chrome may be gone already; what matters is why the run ended
+            log.info("%s: couldn't close Chrome: %s", provider.key, type(exc).__name__)
         finally:
             playwright.stop()
 
@@ -1206,6 +1341,21 @@ def _rejected_note(provider: Provider) -> str:
     return f"{provider.name} didn't take the saved login. Sign in below, and Milestash keeps the login that works."
 
 
+def _background_note(provider: Provider) -> str:
+    return (
+        f"macOS closes Chrome before {provider.name} can finish, because Google Chrome is switched off under "
+        "Background App Activity. Switch it on in System Settings → General → Login Items & Extensions, then "
+        "try again."
+    )
+
+
+def _closed_note(provider: Provider, launched: float) -> str:
+    """What to say when Chrome closed in the middle of a run."""
+    if macos_stops_chrome(launched):
+        return _background_note(provider)
+    return f"Chrome closed before {provider.name} finished. Try again."
+
+
 def _sentences(text: str) -> set[str]:
     """The lines of a page's text that say something (three words or more)."""
     return {" ".join(line.split()) for line in text.splitlines() if len(line.split()) >= 3}
@@ -1323,23 +1473,28 @@ def _watch_page(page, provider: Provider) -> None:
         pass
 
 
-def _type_code(challenge: _Challenge, code: str) -> None:
-    """Type a security code into the site's box like a person, then send it. A code split over one
-    box per digit is typed from the first box on, and the page moves along the boxes itself."""
+def _type_code(challenge: _Challenge, code: str) -> bool:
+    """Type a security code into the site's box like a person, then send it with the page's button
+    (Verify, Continue), or else with Enter. A code split over one box per digit is typed from the
+    first box on, and the page moves along the boxes itself. Whether the page's button sent it."""
     box = challenge.code
+    page = box.owner_frame().page
     if challenge.digits >= 4:
         try:
             _click_like_a_person(box)
         except Exception:
             box.focus(timeout=2000)
-        page = box.owner_frame().page
         for character in code:
             page.keyboard.type(character)
             _key_pause()
     else:
         _type_into(box, code)
     _pause(SEND_PAUSE)
-    box.press("Enter")
+    if _click_form_button(box):
+        return True
+    # Enter where the code was typed: the last of the boxes, when there's one per digit.
+    page.keyboard.press("Enter")
+    return False
 
 
 def _answer_challenge(page, run: "_Run", challenge: _Challenge | None, text: str) -> None:
@@ -1373,9 +1528,14 @@ def _answer_challenge(page, run: "_Run", challenge: _Challenge | None, text: str
                 log.info("%s: asked for a code (way %d)", provider.key, answer["choice"] + 1)
                 return
             if answer["kind"] == "code" and challenge is not None and challenge.code is not None:
-                _type_code(challenge, answer["code"])
-                run.code_at, run.code_checked = time.monotonic(), False
-                log.info("%s: typed the security code", provider.key)
+                clicked = _type_code(challenge, answer["code"])
+                # Sent with the page's own button, there's nothing more to press.
+                run.code_at, run.code_checked = time.monotonic(), clicked
+                log.info(
+                    "%s: typed the security code and %s",
+                    provider.key,
+                    "clicked the code's button" if clicked else "pressed Enter",
+                )
                 return
             if answer["kind"] == "resend":
                 for frame in _frames(page):
@@ -1397,6 +1557,14 @@ def _answer_challenge(page, run: "_Run", challenge: _Challenge | None, text: str
             run.code_checked = True
             if _click_form_button(challenge.code):
                 log.info("%s: clicked the code's button", provider.key)
+            else:
+                log.info("%s: found no button to send the code with", provider.key)
+        elif now - run.code_at > CODE_STUCK:
+            # The window would say "Checking…" for ever: say so, and where to finish.
+            problem = (
+                f"{provider.name} hasn't taken the code yet. Click Show {provider.name}'s page instead, "
+                "and finish there."
+            )
     if challenge is not None and challenge.code is not None:
         question: dict[str, Any] | None = {
             "kind": "code",
@@ -1434,7 +1602,8 @@ def _code_note(provider: Provider) -> str:
 class _Run:
     provider: Provider
     credentials: dict[str, str]
-    # Set while you sign in in the app's window. A refresh has none, and shows nothing.
+    # Set while you sign in in the app's window, and once a refresh waits for you. Until then a
+    # refresh has none, and shows nothing.
     view: SignInView | None
     screen: _Screen | None
     type_login: bool
@@ -1459,6 +1628,14 @@ class _Run:
     # The pages where the app ticked "remember this device".
     ticked: set[str] = dataclasses.field(default_factory=set)
     page: Any = None
+    # A refresh's way to wait for you instead of stopping (see fetch_balance and hold_for_you); when
+    # it started waiting, and what it says if you don't come.
+    wait_for_you: Callable[[], SignInView | None] | None = None
+    held_at: float = 0.0
+    held_note: str = ""
+    # When Chrome started (a time.time()), and whether the app has looked if macOS lets it stay up.
+    launched_at: float = 0.0
+    chrome_checked: bool = False
     _said: str = ""
 
     @property
@@ -1471,19 +1648,67 @@ class _Run:
         return self.type_login and not self.took_over
 
     def needs_you(self, with_you_note: str, refresh_note: str) -> None:
-        """The site wants something only you can give. A refresh stops and says so; while you sign
-        in, the app shows the note above the page and keeps waiting for you."""
-        if self.view is None:
+        """The site wants something only you can give. A refresh waits for you if it can (see
+        hold_for_you), or else stops and says so; while you sign in, the app shows the note above
+        the page and keeps waiting for you."""
+        if self.view is None and not self.hold_for_you(refresh_note):
             log.info("%s: the site needs you: %s", self.provider.key, refresh_note)
             raise NeedsPerson(refresh_note)
+        assert self.view is not None
         if with_you_note != self._said:
             self._said = with_you_note
             self.view.say(with_you_note)
 
+    def hold_for_you(self, refresh_note: str) -> bool:
+        """A refresh came to a step only you can do, like typing the code the site just texted you.
+        Stopping would leave that code on a page that's gone, and clicking Sign in would get a
+        second one. So the refresh keeps the page, and the app says it's waiting for you: open it,
+        and the page shows in the app's window, as after Sign in. Whether it waits (asked once)."""
+        if self.wait_for_you is None or self.page is None:
+            return False
+        ask, self.wait_for_you = self.wait_for_you, None
+        if (view := ask()) is None:
+            return False
+        self.view, self.held_at, self.held_note = view, time.monotonic(), refresh_note
+        self.screen = _Screen(self.context, self.page, view)
+        if self.watcher is None:
+            self.watcher = _TypingWatcher(self.context, self.page)
+        log.info("%s: keeping the page open for you", self.provider.key)
+        return True
+
+    def out_of_time(self, now: float, started: float) -> str | None:
+        """Why the run stops waiting for you, if it has waited long enough: WAIT_FOR_YOU for you to
+        open a refresh that waits for you, then PERSON_TIMEOUT from your last click or key."""
+        if self.view is None:
+            return None
+        opened = self.view.opened_at
+        if self.held_at and not opened:
+            if now < self.held_at + WAIT_FOR_YOU:
+                return None
+            log.info("%s: no one came to finish signing in", self.provider.key)
+            return self.held_note
+        if now < max(started, self.held_at, opened, self.last_input) + PERSON_TIMEOUT:
+            return None
+        return f"The sign-in to {self.provider.name} timed out before it finished. Click Sign in to try again."
+
+    def check_chrome(self, page) -> None:
+        """Before the login first goes in: if macOS is about to close this hidden Chrome (see
+        macos_stops_chrome), stop now, before the site sends a code there'd be no time to type."""
+        if self.chrome_checked or not self.launched_at:
+            return
+        self.chrome_checked = True
+        if not chrome_may_be_stopped():
+            return
+        if (left := self.launched_at + BACKGROUND_CHECK - time.time()) > 0:
+            self.wait(page, left)  # macOS needs a moment to decide, and say so
+        if macos_stops_chrome(self.launched_at):
+            log.info("%s: macOS doesn't let Chrome run without a window", self.provider.key)
+            raise FetchProblem(_background_note(self.provider))
+
     def follow(self, page):
-        """The page to go on with. When the site closed the one the run was on (United and American
-        did, right after taking the security code), that's its newest open tab, or else the balance
-        page opened again in a new one: by then the site usually counts you as signed in."""
+        """The page to go on with. When the site closed the one the run was on, that's its newest
+        open tab, or else the balance page opened again in a new one: by then the site usually
+        counts you as signed in. When Chrome itself closed, there's nothing to go on with."""
         if not page.is_closed():
             return page
         open_pages = [other for other in (self.context.pages if self.context else []) if not other.is_closed()]
@@ -1491,6 +1716,9 @@ class _Run:
             page = open_pages[-1]
             log.info("%s: the site closed its page; going on in its other tab", self.provider.key)
         else:
+            if self.context is not None and _chrome_closed(self.context):
+                log.info("%s: Chrome closed", self.provider.key)
+                raise FetchProblem(_closed_note(self.provider, self.launched_at))
             if self.context is None or self.reopened >= REOPEN_TRIES:
                 raise NeedsPerson(
                     f"{self.provider.name}'s page closed before the sign-in finished. Click Sign in to try again."
@@ -1564,6 +1792,8 @@ def _sign_in_and_read(page, run: _Run) -> int:
     read_at = scrolled_at = 0.0
     # When the run reached the balance page and started looking for the number.
     looking_since: float | None = None
+    # When the site's own error message showed up on the balance page, while it stays there.
+    trouble_since = 0.0
 
     while True:
         now = time.monotonic()
@@ -1571,17 +1801,17 @@ def _sign_in_and_read(page, run: _Run) -> int:
             log.info("%s: you stopped the sign-in", provider.key)
             raise NeedsPerson(f"You stopped the sign-in to {provider.name}. Click Sign in to try again.")
         page = run.page = run.follow(page)
-        if run.with_you and now >= max(started, run.last_input) + PERSON_TIMEOUT:
-            raise NeedsPerson(
-                f"The sign-in to {provider.name} timed out before it finished. Click Sign in to try again."
-            )
+        if (late := run.out_of_time(now, started)) is not None:
+            raise NeedsPerson(late)
         if not run.with_you and now >= started + QUIET_TIMEOUT:
             if looking_since is not None:
                 # Signed in and on the balance page, but the number isn't where the app looks for
                 # it: the site changed the page, which no sign-in fixes.
                 log.info("%s: no balance on the balance page", provider.key)
                 raise FetchProblem(_not_found_note(provider))
-            run.needs_you("", _finish_note(provider, with_you=False))
+            run.needs_you(_finish_note(provider, with_you=True), _finish_note(provider, with_you=False))
+        # Whether the site asks to confirm it's you on this look.
+        asking = False
         url = page.url
         if (where := _where(url)) != last_where:
             log.info("%s: at %s", provider.key, where)
@@ -1590,8 +1820,8 @@ def _sign_in_and_read(page, run: _Run) -> int:
         sign_in_page = _looks_like_sign_in(url)
         at_balance_page = _at_balance_page(url, provider.balance_url)
         if not at_balance_page:
-            looking_since = None
-        fields = _fields(page, sign_in_page)
+            looking_since, trouble_since = None, 0.0
+        fields = _fields(page, sign_in_page, provider.balance_url)
         form = (where, fields.password is not None)
         if fields.password is None and fields.username is None:
             form_since, form_seen = 0.0, ("", False)
@@ -1621,6 +1851,7 @@ def _sign_in_and_read(page, run: _Run) -> int:
                 and not _sentences(_deep_text(page)) - form_said
             )
             if run.types and not run.rejected and form_ready and (not login_tries or cleared):
+                run.check_chrome(page)
                 if login_tries:
                     log.info("%s: the site cleared the login without saying why; typing it again", provider.key)
                 else:
@@ -1646,9 +1877,8 @@ def _sign_in_and_read(page, run: _Run) -> int:
                     run.wait(page, POLL)
                     continue
             # The site asks to confirm it's you, like Chase's "Let's make sure it's you" (on its
-            # dashboard's own address). Only you can do that: a refresh stops, and while you sign
-            # in the app puts the site's question in its own window.
-            asking = False
+            # dashboard's own address). Only you can do that: a refresh waits for you (or stops),
+            # and while you sign in the app puts the site's question in its own window.
             if (
                 reading is None
                 and (login_tries or username_tries or run.with_you)
@@ -1666,15 +1896,20 @@ def _sign_in_and_read(page, run: _Run) -> int:
                     asking = True
                     if not run.with_you:
                         log.info("%s: the site asks to confirm it's you (the page: %s)", provider.key, _title(page))
-                    if not run.with_you:
-                        run.needs_you("", _confirm_note(provider, with_you=False))
+                        run.needs_you(_confirm_note(provider, with_you=True), _confirm_note(provider, with_you=False))
                     _answer_challenge(page, run, challenge, text)
             if not asking:
                 run.ask(None)
             if at_balance_page:
                 looking_since = looking_since or time.monotonic()
                 looked = time.monotonic() - looking_since
-                if looked > TROUBLE_GRACE and (trouble := _site_trouble(page)):
+                # The site's own error message, once it has stayed up a while: one that comes and
+                # goes while the page loads isn't the end.
+                if not (trouble := _site_trouble(page)):
+                    trouble_since = 0.0
+                elif not trouble_since:
+                    trouble_since = time.monotonic()
+                elif time.monotonic() - trouble_since > TROUBLE_GRACE:
                     log.info("%s: the site shows an error", provider.key)
                     raise FetchProblem(f"{provider.name} says: “{trouble}” Try again later.")
                 if looked > READ_TIMEOUT:
@@ -1691,6 +1926,7 @@ def _sign_in_and_read(page, run: _Run) -> int:
                 # sign-in page or right on the account page, like United's.
                 cleared = username_tries < LOGIN_TRIES and now - username_at > RETRY_AFTER and _empty(fields.username)
                 if form_ready and (not username_tries or cleared):
+                    run.check_chrome(page)
                     if _type_username(fields, credentials, provider):
                         log.info("%s: submitted the username", provider.key)
                         username_tries += 1
@@ -1717,8 +1953,10 @@ def _sign_in_and_read(page, run: _Run) -> int:
                 continue
 
         # Long after the login went in and still not on the balance page: the site wants something.
+        # (When it's the site's "confirm it's you", the note above says so already.)
         if (
-            not at_balance_page
+            not asking
+            and not at_balance_page
             and login_tries
             and not run.rejected
             and time.monotonic() - submitted_at > CHALLENGE_GRACE

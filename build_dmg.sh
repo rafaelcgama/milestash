@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds Milestash.app and "Milestash.dmg" in build/. GitHub runs this for each release;
-# to build one yourself on a Mac, run from this folder (the README's "Build it yourself" walks
+# to build one yourself on a Mac, run from this folder (the README's "Build from source" walks
 # through it):
 #   bash build_dmg.sh
 set -euo pipefail
