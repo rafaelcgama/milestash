@@ -12,6 +12,7 @@ and are gone when the sign-in ends. Nothing is written to disk or to the log.
 """
 
 import threading
+import time
 import unicodedata
 from collections import deque
 from typing import Any
@@ -27,6 +28,11 @@ MAX_TEXT = 200
 MAX_SCROLL = 5000
 # Events waiting for the page. More than this means the page has stopped taking them.
 MAX_WAITING = 500
+# A security code you type in the app's own box: letters and digits, at most this many.
+MAX_CODE = 12
+# The most ways to get a code a question offers, and how long each one's words may be.
+MAX_CHOICES = 6
+MAX_CHOICE_TEXT = 80
 
 
 class SignInView:
@@ -44,9 +50,16 @@ class SignInView:
         self._height = 0.0
         self._events: deque[dict[str, Any]] = deque()
         self._note = ""
+        # What the site asks, put as a question the window answers in its own boxes, like "Text to
+        # ***60 or Email to RA***@HOTMAIL.COM?" (see fetching's _Challenge). None while it asks
+        # nothing the app knows how to put, and then you do it on the page itself.
+        self._question: dict[str, Any] | None = None
+        self._asked = 0
         # "open" while you sign in, then "done" (the balance was read) or "ended" (it wasn't).
         self._state = "open"
         self._stopped = False
+        # When the window first showed this sign-in (a time.monotonic()), 0 until it has.
+        self._opened_at = 0.0
 
     # The Chrome side.
 
@@ -68,6 +81,20 @@ class SignInView:
                 self._version += 1
                 self._changed.notify_all()
 
+    def ask(self, question: dict[str, Any] | None) -> None:
+        """A question for the window: {"kind": "choose", "choices": [...]}, {"kind": "code"} or
+        {"kind": "approve"}, with "remember" (a "remember this device" box was ticked for you), "sent"
+        (where the code went) and "problem" (the site turned the last code down). None to take it
+        away. Asking the same thing again changes nothing on screen."""
+        with self._changed:
+            if question == self._question:
+                return
+            self._question = question
+            if question is not None:
+                self._asked += 1
+            self._version += 1
+            self._changed.notify_all()
+
     def take(self) -> list[dict[str, Any]]:
         """The clicks and keys sent since the last call, in the order you made them."""
         with self._changed:
@@ -79,6 +106,7 @@ class SignInView:
         with self._changed:
             self._state = "done" if done else "ended"
             self._picture = None
+            self._question = None
             self._events.clear()
             self._version += 1
             self._changed.notify_all()
@@ -87,6 +115,13 @@ class SignInView:
     def stopped(self) -> bool:
         with self._changed:
             return self._stopped
+
+    @property
+    def opened_at(self) -> float:
+        """When the window first showed this sign-in (a time.monotonic()), or 0 if it hasn't yet:
+        a refresh waiting for you waits longer until you've come."""
+        with self._changed:
+            return self._opened_at
 
     # The window side.
 
@@ -100,6 +135,11 @@ class SignInView:
         with self._changed:
             return self._state == "open" and not self._stopped
 
+    @property
+    def question(self) -> dict[str, Any] | None:
+        with self._changed:
+            return self._question
+
     def picture(self) -> bytes | None:
         """The newest picture of the page, a JPEG."""
         with self._changed:
@@ -109,11 +149,13 @@ class SignInView:
         """Where the sign-in is, once something changed since the status whose version is `after`,
         or after `timeout` seconds. picture is the number of the newest picture (0 for none yet)."""
         with self._changed:
+            self._opened_at = self._opened_at or time.monotonic()
             self._changed.wait_for(lambda: self._version > after, timeout=timeout)
             return {
                 "version": self._version,
                 "state": "ended" if self._stopped and self._state == "open" else self._state,
                 "note": self._note,
+                "question": {**self._question, "number": self._asked} if self._question else None,
                 "picture": self._number if self._picture else 0,
                 "width": self._width,
                 "height": self._height,
@@ -152,6 +194,21 @@ class SignInView:
             if not isinstance(text, str) or not 0 < len(text) <= MAX_TEXT or not _typeable(text):
                 raise ValueError(f"Text to type must be 1 to {MAX_TEXT} characters you can type.")
             return {"kind": "text", "text": text}
+        if kind == "choose":
+            choice = event.get("choice")
+            if isinstance(choice, bool) or not isinstance(choice, int) or not 0 <= choice < MAX_CHOICES:
+                raise ValueError("Not one of the choices.")
+            return {"kind": "choose", "choice": choice}
+        if kind == "code":
+            code = event.get("code")
+            if not isinstance(code, str):
+                raise ValueError("Not a code.")
+            code = "".join(code.split()).replace("-", "")
+            if not 0 < len(code) <= MAX_CODE or not code.isascii() or not code.isalnum():
+                raise ValueError(f"A code is 1 to {MAX_CODE} letters and digits.")
+            return {"kind": "code", "code": code}
+        if kind == "resend":
+            return {"kind": "resend"}
         if kind == "key":
             if event.get("key") not in KEYS:
                 raise ValueError("Not a key the page takes.")

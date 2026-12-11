@@ -3,8 +3,8 @@
 **All your airline miles and credit card points in one place.**
 
 Milestash signs in to each of your loyalty programs, reads the balance and keeps its history, so
-you don't have to visit every site. It runs on your own Mac or Windows PC: your logins are
-encrypted there and only ever sent to each program's own website.
+you don't have to visit every site. It runs on your own Mac: your logins are encrypted there and
+only ever sent to each program's own website.
 
 Supported programs: American AAdvantage, Delta SkyMiles, United MileagePlus, Chase Ultimate
 Rewards, Capital One Miles and American Express Membership Rewards.
@@ -14,12 +14,14 @@ Rewards, Capital One Miles and American Express Membership Rewards.
 | Download | Runs on |
 | --- | --- |
 | **[Download for macOS](https://github.com/rafaelcgama/milestash/releases/latest/download/Milestash.dmg)** | Macs with an Apple chip (M1 or newer) |
-| **[Download for Windows](https://github.com/rafaelcgama/milestash/releases/latest/download/Milestash-Setup.exe)** | Windows 10 (version 1809 or newer) and Windows 11 |
+| **[Download for Windows](https://github.com/rafaelcgama/milestash/releases/latest/download/Milestash-Setup.exe)** | Under construction: no support yet |
 
 These links always get the newest version; every version is on the
 [Releases](https://github.com/rafaelcgama/milestash/releases) page. Milestash also needs
 [Google Chrome](https://www.google.com/chrome/), which it uses to sign in to the programs'
 websites.
+
+> **Windows is under construction**, with no support for now: use Milestash on a Mac.
 
 ## Install
 
@@ -29,7 +31,12 @@ websites.
    **Applications**.
 2. Open Milestash from Applications. The first time only, macOS says it "could not verify"
    Milestash, because the app isn't signed with a paid Apple certificate: click **Done**, then go
-   to **System Settings → Privacy & Security** and click **Open Anyway**.
+   to **System Settings → Privacy & Security**, scroll down to **Security**, click **Open Anyway**
+   (it shows for about an hour after you tried) and enter your Mac's password.
+3. Click **Link your first program**, pick it and enter its login.
+
+That's all: the app sets itself up the first time it opens, and updates itself from then on
+(see [Updates](#updates)).
 
 Or download it from Terminal, which also skips that warning, then drag **Milestash** onto
 **Applications**:
@@ -38,7 +45,14 @@ Or download it from Terminal, which also skips that warning, then drag **Milesta
 curl -fL -o ~/Downloads/Milestash.dmg https://github.com/rafaelcgama/milestash/releases/latest/download/Milestash.dmg && open ~/Downloads/Milestash.dmg
 ```
 
+Milestash signs in with Google Chrome, hidden, while it's open. If **Google Chrome** is switched
+off under **System Settings → General → Login Items & Extensions → Background App Activity**,
+macOS closes that hidden Chrome after about 30 seconds, too soon for sites that send a code:
+switch it on there. The app tells you on the program if it's off.
+
 ### Windows
+
+Under construction, with no support for now.
 
 1. Download **[Milestash-Setup.exe](https://github.com/rafaelcgama/milestash/releases/latest/download/Milestash-Setup.exe)** and open it. The first time only, Windows says "Windows protected your PC",
    because Setup isn't signed with a paid certificate: click **More info**, then **Run anyway**.
@@ -47,6 +61,20 @@ curl -fL -o ~/Downloads/Milestash.dmg https://github.com/rafaelcgama/milestash/r
 Setup installs Milestash for you alone, with no administrator password. On a PC with **Smart App
 Control** turned on, Windows only runs signed apps, so Milestash can't be installed there unless
 Smart App Control is turned off in **Windows Security → App & browser control**.
+
+## Sharing Milestash with friends
+
+Send them the **Download for macOS** link above. It always gets the newest `Milestash.dmg`, and
+they follow [Install](#install): nothing else to set up, no code and no Terminal.
+
+You never have to make the .dmg yourself. Each time a pull request with a new version is merged
+into `main`, GitHub builds `Milestash.dmg` and publishes it at that link (see
+[Branches and releases](#branches-and-releases)), and every installed copy offers **Update now**.
+
+To try a pull request as an installed app before merging it, take the .dmg its checks built: on
+the pull request, open the **mac** check's details, then **Summary → Artifacts →
+Milestash-dmg** (a .zip with the .dmg inside). Or run `make dmg` in the code's folder on your Mac,
+which makes `build/Milestash.dmg` (see [Build from source](#build-from-source)).
 
 ## Using Milestash
 
@@ -58,15 +86,23 @@ nothing sits in the menu bar or next to the clock. Closing the window quits it.
   this computer the way it remembers your own Chrome and stops asking.
 - **Balances refresh by themselves** every time you open the app, three programs at a time.
   **Refresh now** does it on demand, and **Refresh** on a program's page does just that one.
-  Chrome works invisibly, with no window, tab, Dock icon or taskbar button, and types the saved
-  login one key at a time, like a person.
-- **Needs your sign-in** means a site wants something only you can give, like a code by text,
-  usually only the first time. Click **Sign in** on the program, even while others refresh: the
-  site's page shows right in Milestash, with a note saying what the site wants. The app types
-  your saved login; you click and type on the page like in a browser to finish, like entering the
-  code. It's the same hidden Chrome that does the refreshes, so the site gets to know that browser,
-  and from then on refreshes run out of sight again. **Stop** ends the sign-in; nothing else
-  opens, ever.
+  Chrome works invisibly, with no window, tab, Dock icon or taskbar button. It signs in like a
+  person: it moves the pointer to each box, types one key at a time at an uneven pace, and clicks
+  the form's own buttons. After a run that read the balance, the app keeps the site's sign-in
+  (encrypted), so the next refresh is usually still signed in and types no login at all.
+- **Waiting for you** means a site wants something only you can give, like a code by text,
+  usually only the first time. The refresh keeps the site's page open for 10 minutes: click
+  **Continue signing in**, and finish in Milestash's window with the code the site already sent.
+  After that, the program says **Needs your sign-in**: click **Confirm it's you** (or **Sign in**)
+  on it, even while others refresh, and the app signs in again in that window. It types your
+  saved login and puts the site's question in its own boxes: pick where the code goes (like
+  "Text to \*\*\*\*\*\*\*60"), then type the code in Milestash's box, which your Mac can fill
+  in from Messages. Sites that send a request to their phone app instead show "Approve on your
+  phone", and the app carries on once you do. The app ticks the site's "Remember this device"
+  box for you, so the site asks once. Anything else the site shows, use the link to show the
+  site's own page, and click and type on it like in a browser. It's the same hidden Chrome that
+  does the refreshes, so the site gets to know that browser, and from then on refreshes run out of
+  sight again. **Stop** ends the sign-in; nothing else opens, ever.
 - **Check your login** means the site turned down the saved username or password. Click
   **Sign in** and sign in yourself on the site's page, and the app keeps the login that works; or
   save it again. The app never retries a rejected login by itself, so your account doesn't get
@@ -134,16 +170,20 @@ Everything lives in one folder: `~/Library/Application Support/Milestash` on a M
 | --- | --- |
 | `settings.env` | Your encryption keys. Back it up: without it, saved logins can't be decrypted. |
 | `milestash.db` | Your programs and balance history. |
-| `Browser/` | Each program's Chrome profile: the site's cookies, which keep it signed in and remember this computer. Deleting one makes that site ask for a security code again. |
+| `Browser/` | Each program's Chrome profile: the site's cookies, which remember this computer. Deleting one makes that site ask for a security code again. |
 | `Diagnostics/` | A log of what the app did and screenshots of pages where a fetch failed. Safe to send when something needs fixing: the screenshots black out every box, so nothing typed shows (cover account numbers the page itself shows). **Help → Show Diagnostics in Finder** (**in File Explorer** on Windows) opens it. |
 
 ### Security
 
 - Program logins are encrypted with AES-256-GCM before they're saved, and each one is tied to its
-  account. They're only ever sent to the program's own website.
+  account. The app types a login only on the program's own website, never into a form from another
+  site, the way Chrome fills a saved password only on the site it was saved for.
+- On a Mac, the app's Chrome keeps Chrome's sandbox on, like your own Chrome: the pages it opens
+  are walled off from the rest of your computer.
 - The sites' cookies stay in each program's Chrome profile, which Chrome encrypts the same way it
   protects your own Chrome's cookies: with your Mac's Keychain, or on Windows with your Windows
-  account.
+  account. The few that keep a site signed in, which Chrome forgets when it closes, are kept in the
+  database encrypted like the logins, and dropped once the site ends that sign-in.
 - Only you can open the app's folder or read what the app writes. (On Windows, the folder is in
   your own AppData, which other people on the PC can't open.)
 - The app's pages are served only to its own window on your computer. Each launch makes a new secret
@@ -152,8 +192,10 @@ Everything lives in one folder: `~/Library/Application Support/Milestash` on a M
 - The pages run only the app's own scripts, can't be shown inside another site and aren't kept on
   disk.
 - While you sign in, the pictures of the site's page stay in the app's memory and are gone when
-  the sign-in ends. Only the app's own window can see them, and only clicks, scrolls, keys and
-  text reach the site's page from it, each one checked first. Nothing you type there is logged.
+  the sign-in ends. Only the app's own window can see them, and only clicks, scrolls, keys, text
+  and your answers to the site's question (a choice from its list, or a code of letters and digits)
+  reach the site's page from it, each one checked first. Nothing you type there is logged, codes
+  included.
 - Updates come only from this repository's releases on GitHub, over HTTPS, and must match the
   SHA-256 GitHub lists for them, or nothing is installed.
 
@@ -233,7 +275,8 @@ src/milestash/
   system.py      which computer it runs on, and what it calls things (Finder or File Explorer)
   windows.py     Windows only: one copy at a time, the screen, Chrome's version
   fetching.py    signs in with Chrome, in each program's own profile, and reads a balance
-  sign_in_view.py  carries a sign-in's page to the window, and your clicks and keys back
+  sign_in_view.py  carries a sign-in's page and the site's questions to the window, and your
+                   clicks, keys and answers back
   providers/     one module per program: where its balance page is and how to read it
   services/      accounts, balances, background refresh
   updates.py     Check for Updates, one-click install (.dmg or Setup.exe), Move to Applications
@@ -306,22 +349,24 @@ Windows.
 
 - `main` is what the installed app updates from, so every change goes on its own branch with a
   pull request. CI runs lint and every test on it, the browser ones included, which takes about
-  10 minutes. It also runs every test on Windows with Google Chrome, then builds Setup.exe (even
-  when a test failed, so one run shows every problem) and, when everything passed, keeps it with
-  the run for 30 days: on the pull request, open the **windows** check's details, then
-  **Summary → Artifacts → Milestash-Setup** (a .zip with Setup.exe inside) to try it before
-  merging.
+  10 minutes, and builds the Mac app's .dmg the way a release does, kept with the run for 30 days
+  (see [Sharing Milestash with friends](#sharing-milestash-with-friends)). It also runs every
+  test on Windows and builds Setup.exe, but Windows is under construction: that check shows what
+  fails there and never blocks a pull request.
 - To try a branch before merging: `git fetch && git switch <branch> && make app`.
   `git switch main` goes back.
-- Each pull request that changes the app bumps the version in `pyproject.toml` and
-  `src/milestash/__init__.py` (a test checks they match), runs `uv lock` so `uv.lock` has the
-  new version too (CI fails otherwise), and adds a `CHANGELOG.md` entry.
+- Every pull request bumps the version, even a docs-only one (`AGENTS.md` says which number), in
+  `pyproject.toml` and `src/milestash/__init__.py` (a test checks they match), runs `uv lock` so
+  `uv.lock` has the new version too (CI fails otherwise), and adds a `CHANGELOG.md` entry.
 - Every pull request also updates this README when it changes anything the README describes.
+- `AGENTS.md` holds the rules for AI coding tools: how to pick the version number, the changelog,
+  branch names and the app's security rules.
 - Merging into `main` with a new version publishes it: the release workflow builds the .dmg on a
   Mac runner and Setup.exe on a Windows runner (a few minutes, under **Actions**) and attaches
-  both to one GitHub release, and the installed apps offer it. If either build fails, nothing is
-  released until it's fixed or the run's **Re-run failed jobs** succeeds. Merging without a
-  version bump releases nothing.
+  them to one GitHub release, and the installed apps offer it. The Mac app decides: if the .dmg
+  fails, nothing is released until it's fixed or the run's **Re-run failed jobs** succeeds. If
+  only Setup.exe fails, the release goes out without it. Merging without a version bump releases
+  nothing.
 - Every release names its files `Milestash.dmg` and `Milestash-Setup.exe`, so the download links
   at the top (`releases/latest/download/<name>`) always fetch the newest one. The installed app
   finds its own file by how the name ends, `.dmg` or `-Setup.exe` (`updates.download_ending`). A

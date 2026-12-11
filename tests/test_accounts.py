@@ -111,6 +111,7 @@ def test_bad_balance_input_keeps_what_you_typed(client):
     for data, message in (
         ({"balance": "lots"}, "whole number"),
         ({"balance": "-5"}, "whole number"),
+        ({"balance": "1,000,000,000,000"}, "too big"),
         ({"balance": "100", "expiring_amount": "50"}, "Add the date"),
         ({"balance": "100", "expires_on": "2001-01-01"}, "already passed"),
         ({"balance": "100", "expiring_amount": "500", "expires_on": "2999-01-01"}, "at most the balance"),
@@ -119,6 +120,14 @@ def test_bad_balance_input_keeps_what_you_typed(client):
         assert response.status_code == 400, data
         assert message in response.text, data
         assert f'value="{data["balance"]}"' in response.text
+
+
+def test_a_program_that_isnt_there_is_not_found(client):
+    missing = "00000000-0000-4000-8000-000000000000"
+    assert client.get(f"/accounts/{missing}").status_code == 404
+    form = "/accounts/new?provider=united"
+    assert post_form(client, f"/accounts/{missing}/delete", {}, token_from=form).status_code == 404
+    assert post_form(client, f"/accounts/{missing}/balance", {"balance": "5"}, token_from=form).status_code == 404
 
 
 def test_latest_snapshot_wins(client, db):

@@ -321,3 +321,29 @@ button.button[disabled].is-busy { cursor: progress; }
   resize: none;
   overflow: hidden;
 }
+
+/* The site's "confirm it's you" step, asked in the app's own boxes on the sign-in page. */
+.ask { max-width: 440px; margin: 8px auto 16px; }
+.ask h2 { margin-bottom: 4px; }
+.ask-step > * + * { margin-top: 12px; }
+.ask-choices { border: 0; margin: 12px 0; padding: 0; display: grid; gap: 8px; }
+.ask-choice {
+  display: flex; flex-direction: row; align-items: center; gap: 10px; padding: 10px 12px; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+}
+.ask-choice:has(input:checked) { border-color: var(--accent); }
+.ask-choice input { accent-color: var(--accent); margin: 0; width: auto; flex: none; padding: 0; }
+.ask-choice span { flex: 1; text-align: left; }
+.ask-code-box {
+  display: block; width: 100%; font: inherit; font-size: 1.5rem; font-weight: 600; letter-spacing: 0.35em;
+  text-align: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text);
+}
+.ask-code-box:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ask-actions { display: flex; align-items: center; gap: 16px; }
+.ask-problem { color: var(--bad); font-weight: 600; }
+.ask-remember { color: var(--good); font-size: 0.875rem; margin: 12px 0 0; }
+.ask-waiting { font-weight: 600; }
+#ask-show-page { display: block; margin: 12px auto 0; }
+.ask-back { display: block; margin: 0 0 10px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

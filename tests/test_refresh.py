@@ -10,7 +10,8 @@ from pydantic import SecretStr
 from milestash import fetching
 from milestash.models import BalanceSnapshot, LoyaltyAccount, SyncStatus
 from milestash.providers import Expiration
-from milestash.services import accounts
+from milestash.security.vault import Vault, generate_key
+from milestash.services import accounts, refresh
 from milestash.web import create_app
 
 from conftest import CSRF_PATTERN, post_form
@@ -32,6 +33,10 @@ class FakeSites:
         self.logins: list[dict] = []
         # What each program's page says about expiring, by key.
         self.expiring: dict[str, list] = {}
+        # The sign-in each program's site leaves after a run that read the balance, by key.
+        self.sessions: dict[str, list] = {}
+        # Each program's last refresh's way to wait for you, by key (see fetching.fetch_balance).
+        self.waits: dict[str, object] = {}
 
     def __call__(
         self,
@@ -45,8 +50,11 @@ class FakeSites:
         seed_cookies=None,
         on_new_login=None,
         on_expirations=None,
+        on_session=None,
+        wait_for_you=None,
     ):
         self.calls.append((provider.key, view is not None))
+        self.waits[provider.key] = wait_for_you
         self.profiles.append(profile)
         self.seeds.append(seed_cookies)
         self.typed.append(type_login)
@@ -58,6 +66,8 @@ class FakeSites:
             raise answer
         if on_expirations:
             on_expirations(self.expiring.get(provider.key, []))
+        if on_session and provider.key in self.sessions:
+            on_session(self.sessions[provider.key])
         return answer
 
 
@@ -252,6 +262,7 @@ def test_your_clicks_and_keys_reach_the_page(settings):
             [],
             "not json",
             "x" * 20_001,
+            "[" * 5000 + "]" * 5000,
         ):
             assert send(bad) == 400, bad
         assert send([{"kind": "click", "x": 1, "y": 1}], csrf="wrong") == 403
@@ -547,6 +558,30 @@ def test_failed_fetch_shows_why(settings):
         with app.state.sessionmaker() as db:
             assert db.query(LoyaltyAccount).one().sync_status == SyncStatus.ERROR
         assert "Couldn&#39;t reach United Airlines" in window.get("/").text
+
+
+def test_a_login_that_cant_be_read_says_to_save_it_again(settings):
+    sites = FakeSites()
+    app = open_app(settings, sites)
+    with TestClient(app, base_url="http://127.0.0.1") as window:
+        window.get("/?token=t")
+        path = link_with_login(window, "united").url.path
+        app.state.refresher.wait()
+        with app.state.sessionmaker() as db:
+            # As if the database came to this computer without the key that locked its logins.
+            other = Vault.from_config(f"other:{generate_key()}")
+            db.query(LoyaltyAccount).one().credentials_encrypted = other.encrypt_json({"password": "pw"}, context="x")
+            db.commit()
+        fetched = len(sites.calls)
+        post_form(window, path + "/refresh", {}, token_from=path)
+        app.state.refresher.wait()
+        assert len(sites.calls) == fetched  # no site was opened
+        assert "Save the login again" in window.get("/").text
+        # Saving it again fixes it.
+        post_form(window, path + "/login", {"credential_username": "me", "credential_password": "new"}, token_from=path)
+        app.state.refresher.wait()
+        assert sites.logins[-1] == {"username": "me", "password": "new"}
+        assert "Up to date" in window.get("/").text
 
 
 def test_connected_program_page_is_just_the_balance(settings):
@@ -868,3 +903,94 @@ def test_a_sign_in_takes_the_place_of_a_refresh_waiting_its_turn(settings):
         let_go.set()
         app.state.refresher.wait(10)
         assert [call for call in sites.calls if call[0] == "delta"] == [("delta", True)]
+
+
+def test_a_sign_in_is_kept_for_the_next_refresh(settings):
+    # The cookies that keep the site signed in, which Chrome forgets when it closes, are kept
+    # (encrypted) after a run that read the balance, and handed back to the next run.
+    sites = FakeSites()
+    signed_in = [{"name": "session", "value": "abc", "domain": ".united.com", "path": "/", "expires": -1}]
+    sites.sessions["united"] = signed_in
+    app = open_app(settings, sites)
+    with TestClient(app, base_url="http://127.0.0.1") as window:
+        window.get("/?token=t")
+        link_with_login(window, "united")
+        app.state.refresher.wait()
+        with app.state.sessionmaker() as db:
+            account = db.query(LoyaltyAccount).one()
+            assert accounts.read_session_state(app.state.vault, account) == {"cookies": signed_in}
+            assert b"abc" not in account.session_state_encrypted
+
+        post_form(window, "/refresh", {}, token_from="/")
+        app.state.refresher.wait()
+        assert sites.seeds[-1] == signed_in
+
+        # A run that didn't get in drops it: the site ended that sign-in.
+        sites.answers["united"] = fetching.NeedsPerson("United wants to confirm it's you.")
+        post_form(window, "/refresh", {}, token_from="/")
+        app.state.refresher.wait()
+        with app.state.sessionmaker() as db:
+            assert db.query(LoyaltyAccount).one().session_state_encrypted is None
+
+
+def test_a_refresh_that_needs_a_code_waits_for_you_on_the_same_page(settings):
+    # United texts a code as soon as a refresh signs in. Instead of stopping, the refresh keeps
+    # that page and waits for you: opening it shows that page, so the code you got is the one you
+    # type, and nothing signs in a second time to send another.
+    sites = FakeSites()
+    note = "United Airlines wants to confirm it's you, usually only the first time."
+    you_finished = threading.Event()
+
+    def united_texts_a_code(view):
+        held = sites.waits["united"]()
+        held.show(PICTURE, 1200, 800)
+        held.say(note)
+        you_finished.wait(10)
+        return 52300
+
+    sites.answers["united"] = united_texts_a_code
+    app = open_app(settings, sites)
+    with TestClient(app, base_url="http://127.0.0.1") as window:
+        window.get("/?token=t")
+        path = link_with_login(window, "united").url.path
+        assert until(lambda: app.state.refresher.view(path.rsplit("/", 1)[-1]) is not None)
+        for elsewhere in (window.get("/").text, window.get(path).text):
+            assert "Waiting for you" in elsewhere and "Continue signing in" in elsewhere
+
+        # Confirming it's you opens the page that's waiting; nothing signs in again.
+        page = post_form(window, path + "/sign-in", {"back": "dashboard"}, token_from="/")
+        assert page.url.path == path + "/sign-in" and ">Sign in to United Airlines</h1>" in page.text
+        status = window.get(path + "/sign-in/status?after=0").json()
+        assert status["state"] == "open" and status["note"] == note and status["picture"] == 1
+
+        you_finished.set()
+        app.state.refresher.wait()
+        assert sites.calls == [("united", False)]
+        dashboard = window.get("/").text
+        assert "52,300" in dashboard and "Waiting for you" not in dashboard
+
+
+def test_a_refresh_waiting_for_you_doesnt_hold_up_the_others(settings, monkeypatch):
+    monkeypatch.setattr(refresh, "MAX_PARALLEL", 1)
+    sites = FakeSites()
+    let_go = threading.Event()
+
+    def united_waits_for_you(view):
+        sites.waits["united"]()
+        let_go.wait(10)
+        return 1000
+
+    sites.answers["united"] = united_waits_for_you
+    app = open_app(settings, sites)
+    refresher = app.state.refresher
+    with TestClient(app, base_url="http://127.0.0.1") as window:
+        window.get("/?token=t")
+        path = link_with_login(window, "united").url.path
+        assert until(lambda: refresher.view(path.rsplit("/", 1)[-1]) is not None)
+        link_with_login(window, "chase")
+        assert until(lambda: ("chase", False) in sites.calls)
+        assert not let_go.is_set()  # Chase didn't wait behind United
+        let_go.set()
+        refresher.wait(10)
+        # Once no one waits for you, it's one Chrome at a time again.
+        assert until(lambda: len([worker for worker in refresher._workers if worker.is_alive()]) == 1)

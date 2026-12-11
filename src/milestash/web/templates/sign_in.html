@@ -15,6 +15,36 @@
   </form>
 </div>
 <p class="sign-in-note{% if note %} sign-in-asks{% endif %}" id="sign-in-note" role="status" data-default="{{ waiting_note }}">{{ note or waiting_note }}</p>
+{# The site's "confirm it's you" step, asked in the app's own boxes. sign-in.js fills it in from
+   what the page shows, and the picture of the page stays one click away. #}
+<section class="card ask" id="ask" aria-live="polite" hidden>
+  <form id="ask-choose" class="ask-step" hidden>
+    <h2>Confirm it's you</h2>
+    <p class="muted">{{ provider.name }} sends a one-time code. Where should it go?</p>
+    <fieldset class="ask-choices" id="ask-choices"><legend class="visually-hidden">Where to send the code</legend></fieldset>
+    <button type="submit" class="button" data-busy="Sending…">Send code</button>
+  </form>
+  <form id="ask-code" class="ask-step" hidden>
+    <h2>Enter the code</h2>
+    <p class="muted" id="ask-sent"></p>
+    <p class="ask-problem" id="ask-problem" role="alert" hidden></p>
+    <input class="ask-code-box" id="ask-code-box" name="code" autocomplete="one-time-code" inputmode="numeric"
+           maxlength="12" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="The code" required>
+    <p class="muted small">Your Mac can fill it in from Messages.</p>
+    <div class="ask-actions">
+      <button type="submit" class="button" data-busy="Checking…">Confirm</button>
+      <button type="button" class="button-link" id="ask-resend">Send a new code</button>
+    </div>
+  </form>
+  <div id="ask-approve" class="ask-step" hidden>
+    <h2>Approve on your phone</h2>
+    <p class="muted">{{ provider.name }} sent a sign-in request to your phone. Approve it there, and Milestash carries on by itself.</p>
+    <p class="ask-waiting">Waiting…</p>
+  </div>
+  <p class="ask-remember" id="ask-remember" hidden>✓ Remember this device, ticked for you, so {{ provider.name }} asks once.</p>
+  <button type="button" class="button-link small" id="ask-show-page">Show {{ provider.name }}'s page instead</button>
+</section>
+<button type="button" class="button-link small ask-back" id="ask-back" hidden>Back to the code</button>
 <div class="screen" id="screen"
      data-status="/accounts/{{ account.id }}/sign-in/status"
      data-picture="/accounts/{{ account.id }}/sign-in/picture"
@@ -26,7 +56,7 @@
   <textarea class="screen-keys" id="screen-keys" aria-label="Typing here types on {{ provider.name }}'s page"
             autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
 </div>
-<p class="muted small">
+<p class="muted small" id="screen-about">
   This is {{ provider.name }}'s own page, in the Chrome that Milestash refreshes with, out of sight. Click and type
   on it like in a browser. Once you're signed in, Milestash reads your {{ provider.unit }} and brings you back.
 </p>
